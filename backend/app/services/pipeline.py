@@ -23,6 +23,7 @@ import statistics
 from datetime import date, datetime, timedelta, timezone
 
 import httpx
+from cachetools import TTLCache
 from nkz_platform_sdk import auth as sdk_auth
 from nkz_platform_sdk.crypto import generate_hmac_signature
 
@@ -1081,6 +1082,11 @@ async def trigger(
     et0_fidelity = meteo.fidelity.get("et0_mm", "unavailable")
 
     now = datetime.fromtimestamp(now_ts, tz=timezone.utc)
+    # The night's frost verdict, so this rewrite of the day entity keeps it.
+    frost_thermal = await _parcel_frost(
+        tenant_id, effective_parcel, now, season_start=season_start, gdd=gdd, stage_table=stage_table,
+        crop_context=crop_context,
+    )
 
     def _mk_assessment(zone: Zone | None) -> CropHealthAssessment:
         a = CropHealthAssessment(
@@ -1164,6 +1170,7 @@ async def trigger(
             parcel_stress=True,
             sensor_context=sensor_context,
             day_store=redis_state,
+            frost_thermal=frost_thermal,
         )
 
     # Zonal: the device's window-engines run for its zone; others sensorless.
@@ -1223,6 +1230,7 @@ async def trigger(
                 sensor_context=sensor_context if is_sensor else None,
                 fidelity_out=used_fidelity,
                 day_store=redis_state,
+                frost_thermal=frost_thermal,
             )
         except Exception as exc:
             logger.warning("trigger: zone %s failed for %s — skipped: %s", z.zone_id, effective_parcel, exc)
@@ -1298,6 +1306,7 @@ async def _run_engines(
     wetness_class: str | None = None,
     season_start: str | None = None,
     day_store=None,
+    frost_thermal: ThermalStressResult | None = None,
 ) -> CropHealthAssessment:
     """Shared engine-fusion core.
 
@@ -1322,6 +1331,9 @@ async def _run_engines(
 
     ``day_store`` (Redis) keeps the day's sensor CWSI per parcel/zone and the day's
     NDVI season series; None disables both (no CWSI from earlier calls).
+
+    ``frost_thermal`` is the parcel's frost verdict on yesterday's minimum (``_parcel_frost``);
+    both write paths pass it, so a sensor rewrite of the day entity keeps it.
     """
     from_under_panel = sensor_context == UNDER_PANEL
 
@@ -1452,6 +1464,7 @@ async def _run_engines(
                 )
         except Exception as exc:
             logger.warning("pipeline: thermal stress evaluation failed for parcel %s — skipped: %s", effective_parcel, exc)
+    assessment.thermal = worse_thermal(assessment.thermal, frost_thermal)
 
     # Vigor (opportunistic — fetches latest vegetation index for the parcel)
     ndvi_val = None
@@ -2544,17 +2557,6 @@ async def _assess_zone(
     elif phenology:
         assessment.phenology_stage = phenology.stage
 
-    # Frost verdict on yesterday's minimum for this zone's stage, before the engines compute
-    # the composite index and the overall severity from it.
-    frost_tmin = crop_ctx.get("frost_tmin")
-    if frost_tmin is not None:
-        tr = frost_verdict(frost_tmin[0], assessment.phenology_stage, crop_ctx.get("frost_limits"),
-                           fidelity=_tmin_fidelity(frost_tmin[1]))
-        if tr is not None:
-            assessment.thermal = ThermalStressResult(
-                condition=tr.condition, severity=tr.severity, data_fidelity=tr.data_fidelity,
-            )
-
     await _run_engines(
         assessment,
         metric_type="",
@@ -2579,6 +2581,7 @@ async def _assess_zone(
         zone_urn=None if whole else zone.urn,
         fidelity_out=used_fidelity,
         day_store=day_store,
+        frost_thermal=crop_ctx.get("frost_thermal"),
     )
     if not whole:
         # What the engines actually used overrides the optimistic defaults.
@@ -2749,9 +2752,11 @@ async def compute_assessment(
         "now": now,
         # Rainfed or irrigated: every zone assessment carries it before its severity is computed.
         "irrigation_regime": await parcel_site.parcel_regime(parcel_short, tenant_id),
-        # Yesterday's minimum (parcel-level; zones inherit it) and the sourced frost limits per stage.
-        "frost_tmin": await _fetch_last_day_tmin(tenant_id, parcel_id, now.date() - timedelta(days=1)),
-        "frost_limits": _frost_limits(crop_context_obj),
+        # Frost verdict on yesterday's minimum, judged once for the parcel's GDD stage: zones inherit it.
+        "frost_thermal": await _parcel_frost(
+            tenant_id, parcel_id, now, season_start=season_start, gdd=gdd, stage_table=thresholds,
+            crop_context=crop_context_obj,
+        ),
     }
 
     # Resolve zones (levels of the current AgriManagementZone zoning) or whole-parcel.
@@ -3500,6 +3505,67 @@ def _frost_limits(crop_context) -> list:
 def _tmin_fidelity(origin: str) -> str:
     """dataFidelity of a daily minimum by its origin; Open-Meteo fills are a regional proxy."""
     return origin if origin in ("iot_sensor", "parcel_weather") else "regional_proxy"
+
+
+# Yesterday's minimum per (tenant, parcel, day): the sensor path asks for it on every
+# rewrite of the day entity. Good answers only; the closed day replaces a fill within the hour.
+_TMIN_CACHE_TTL_S = 3600
+_tmin_cache: TTLCache = TTLCache(maxsize=4096, ttl=_TMIN_CACHE_TTL_S)
+
+
+async def _parcel_frost(
+    tenant_id: str,
+    parcel_id: str,
+    now: datetime,
+    *,
+    season_start,
+    gdd: float | None,
+    stage_table,
+    crop_context,
+) -> ThermalStressResult | None:
+    """The parcel's frost verdict on yesterday's minimum, or None; never raises.
+
+    Only for a crop cycle in progress, and the stage is the GDD stage only (no season
+    start, no GDD or no stage table → no verdict); the limits are crop-context's sourced
+    ``frost_by_stage`` rows (``frost_verdict`` has no default).
+    """
+    try:
+        if season_start is None or gdd is None or not stage_table:
+            return None
+        stage = derive_stage_from_gdd(gdd, stage_table)
+        day = now.date() - timedelta(days=1)
+        key = (tenant_id, parcel_id.split(":")[-1], day)
+        tmin = _tmin_cache.get(key)
+        if tmin is None:
+            tmin = await _fetch_last_day_tmin(tenant_id, parcel_id, day)
+            if tmin is not None:
+                _tmin_cache[key] = tmin
+        if tmin is None:
+            return None
+        tr = frost_verdict(tmin[0], stage, _frost_limits(crop_context), fidelity=_tmin_fidelity(tmin[1]))
+    except Exception as exc:  # noqa: BLE001 — an assessment never fails on its frost verdict
+        logger.warning("pipeline: frost verdict failed for tenant %s parcel=%s — none: %s",
+                       tenant_id, parcel_id, exc)
+        return None
+    if tr is None:
+        return None
+    return ThermalStressResult(condition=tr.condition, severity=tr.severity, data_fidelity=tr.data_fidelity)
+
+
+_THERMAL_RANK = {"LOW": 0, "MEDIUM": 1, "HIGH": 2, "CRITICAL": 3}
+
+
+def worse_thermal(
+    current: ThermalStressResult | None, frost: ThermalStressResult | None,
+) -> ThermalStressResult | None:
+    """The more severe of a canopy result and the frost verdict; the frost verdict on a tie."""
+    if frost is None:
+        return current
+    if current is None:
+        return frost
+    if _THERMAL_RANK.get(current.severity, 0) > _THERMAL_RANK.get(frost.severity, 0):
+        return current
+    return frost
 
 
 _IRRIGATION_PAGE = 1000

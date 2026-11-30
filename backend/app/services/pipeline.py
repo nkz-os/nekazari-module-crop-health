@@ -37,6 +37,7 @@ from app.engines.under_panel_stress import (
 )
 from app.engines.phenology_progress import derive_stage_from_gdd
 from app.engines.senescence import end_of_season_reached
+from app.engines.thermal_stress import frost_verdict
 from app.engines.water_stress_level import CWSI_CUTS, resolve_indicator, severity_name
 from app.engines.water_stress import (
     CLEAR_SKY_MIN_RS_RSO,
@@ -360,6 +361,10 @@ def _determine_overall_severity(assessment: CropHealthAssessment) -> Severity:
 
     if assessment.mds:
         severities.append(assessment.mds.severity)
+
+    # Only a frost at or under the stage's sourced limit raises it; a warning does not.
+    if assessment.thermal and assessment.thermal.condition == "frost_damage":
+        severities.append(Severity(assessment.thermal.severity))
 
     if not severities:
         return Severity.LOW
@@ -2539,6 +2544,17 @@ async def _assess_zone(
     elif phenology:
         assessment.phenology_stage = phenology.stage
 
+    # Frost verdict on yesterday's minimum for this zone's stage, before the engines compute
+    # the composite index and the overall severity from it.
+    frost_tmin = crop_ctx.get("frost_tmin")
+    if frost_tmin is not None:
+        tr = frost_verdict(frost_tmin[0], assessment.phenology_stage, crop_ctx.get("frost_limits"),
+                           fidelity=_tmin_fidelity(frost_tmin[1]))
+        if tr is not None:
+            assessment.thermal = ThermalStressResult(
+                condition=tr.condition, severity=tr.severity, data_fidelity=tr.data_fidelity,
+            )
+
     await _run_engines(
         assessment,
         metric_type="",
@@ -2733,6 +2749,9 @@ async def compute_assessment(
         "now": now,
         # Rainfed or irrigated: every zone assessment carries it before its severity is computed.
         "irrigation_regime": await parcel_site.parcel_regime(parcel_short, tenant_id),
+        # Yesterday's minimum (parcel-level; zones inherit it) and the sourced frost limits per stage.
+        "frost_tmin": await _fetch_last_day_tmin(tenant_id, parcel_id, now.date() - timedelta(days=1)),
+        "frost_limits": _frost_limits(crop_context_obj),
     }
 
     # Resolve zones (levels of the current AgriManagementZone zoning) or whole-parcel.
@@ -3423,6 +3442,64 @@ async def _fetch_daily_water(
         logger.warning("_fetch_daily_water: failed for tenant %s parcel=%s — no daily water data: %s",
                        tenant_id, parcel_id, exc)
         return None
+
+
+async def _fetch_last_day_tmin(tenant_id: str, parcel_id: str, day: date) -> tuple[float, str] | None:
+    """Minimum air temperature of `day` and its origin, from weather-api's parcel daily series.
+
+    The origin is the day's `tmin_c` source when weather-api names one (an IoT sensor),
+    else the day's source (`parcel_weather`, or an Open-Meteo fill such as `model_analysis`).
+    None when the day or its minimum is missing, or on any failure. Signed like `_fetch_gdd`.
+    """
+    settings = get_settings()
+    secret = _hmac_secret()
+    if not settings.weather_daily_url or not secret:
+        logger.warning("_fetch_last_day_tmin: weather-api url or signing secret unset — no frost verdict")
+        return None
+    key = day.isoformat()
+    params = {"start": key, "end": key, "fill": "open_meteo"}
+    headers = {
+        "X-Tenant-ID": tenant_id,
+        "X-Auth-Signature": generate_hmac_signature(secret, "", tenant_id),
+    }
+    short = parcel_id.split(":")[-1]
+    try:
+        async with httpx.AsyncClient(timeout=_DAILY_TIMEOUT_S) as client:
+            resp = await client.get(
+                f"{settings.weather_daily_url}/api/weather/parcel/{short}/daily",
+                params=params,
+                headers=headers,
+            )
+        if resp.status_code != 200:
+            logger.warning("_fetch_last_day_tmin: HTTP %d for tenant %s parcel=%s",
+                           resp.status_code, tenant_id, parcel_id)
+            return None
+        days = (resp.json() or {}).get("days") or []
+    except Exception as exc:  # noqa: BLE001 — an assessment never fails on its frost verdict
+        logger.warning("_fetch_last_day_tmin: failed for tenant %s parcel=%s — no frost verdict: %s",
+                       tenant_id, parcel_id, exc)
+        return None
+    for d in days:
+        if str(d.get("date", ""))[:10] != key:
+            continue
+        tmin = d.get("tmin_c")
+        if not isinstance(tmin, (int, float)) or isinstance(tmin, bool):
+            return None
+        origin = (d.get("sources") or {}).get("tmin_c") or d.get("source")
+        return float(tmin), str(origin or "unknown")
+    return None
+
+
+def _frost_limits(crop_context) -> list:
+    """crop-context's sourced frost limits per stage; [] when absent or malformed."""
+    limits = getattr(crop_context, "thermal_limits", None)
+    rows = limits.get("frost_by_stage") if isinstance(limits, dict) else None
+    return rows if isinstance(rows, list) else []
+
+
+def _tmin_fidelity(origin: str) -> str:
+    """dataFidelity of a daily minimum by its origin; Open-Meteo fills are a regional proxy."""
+    return origin if origin in ("iot_sensor", "parcel_weather") else "regional_proxy"
 
 
 _IRRIGATION_PAGE = 1000

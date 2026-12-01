@@ -8,6 +8,7 @@ from datetime import date, timedelta
 import pytest
 
 from app.services import pipeline
+from tests.crop_fakes import crop_from
 from tests.test_pipeline_under_panel_stress import (
     PARCEL, YESTERDAY, FakeRedis, _setup, _trigger, soil_reading,
 )
@@ -62,7 +63,7 @@ def _setup_scheduled(monkeypatch, redis, *, redis_error=False, fetch=None, irrig
         return redis
 
     fetch = fetch or _fetch_full()
-    monkeypatch.setattr(pipeline, "_read_assigned_crop", _crop)
+    crop_from(monkeypatch, _crop)
     monkeypatch.setattr(pipeline, "_gather_parcel_sensors", _no_sensors)
     monkeypatch.setattr(pipeline, "_fetch_daily_water", fetch)
     monkeypatch.setattr(pipeline, "_fetch_irrigation", irrigation or _irrigation())

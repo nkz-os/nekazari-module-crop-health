@@ -18,7 +18,7 @@ from nkz_platform_sdk.notify_auth import derived_tokens_from_env
 from nkz_platform_sdk.subscriptions import SubscriptionRegistrar
 
 from app.config import get_settings
-from app.services import weekly_report
+from app.services import context_client, weekly_report
 from app.services import phenology_dates
 from app.services.pipeline import compute_assessment
 from app.services.work_alerts import emit_work_alerts
@@ -189,10 +189,15 @@ async def run_scheduled_assessments(request: Request, body: ScheduledRunRequest)
         body.tenant_id, body.cursor, body.batch_size
     )
     written, errors = 0, []
+    not_assessed: dict[str, int] = {}
     dates_failures, dates_attempted, dates_stopped = 0, 0, False
     for parcel_id in ids:
         try:
-            result = await compute_assessment(parcel_id, body.tenant_id)
+            try:
+                result = await compute_assessment(parcel_id, body.tenant_id)
+            except context_client.CropNotAssessed as exc:
+                not_assessed[exc.reason] = not_assessed.get(exc.reason, 0) + 1
+                continue
             if result is not None:
                 written += 1
                 if not dates_stopped:
@@ -221,6 +226,7 @@ async def run_scheduled_assessments(request: Request, body: ScheduledRunRequest)
         "processed": len(ids),
         "written": written,
         "errors": errors,
+        "not_assessed": not_assessed,
         "next_cursor": next_cursor,
     }
 

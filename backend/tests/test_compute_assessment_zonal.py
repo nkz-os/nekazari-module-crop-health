@@ -2,6 +2,7 @@ import pytest
 from datetime import datetime, timezone
 
 from app.services import pipeline
+from tests.crop_fakes import crop_from
 from app.services.zonation import Zone
 from app.schemas import CropHealthAssessment, Severity
 
@@ -45,14 +46,12 @@ def _patch_crop_level(monkeypatch):
     async def _gdd(*a, **k):
         return {"gdd_total": 300.0}
 
-    monkeypatch.setattr(pipeline, "_read_assigned_crop", _crop, raising=False)
-    monkeypatch.setattr(pipeline.context_client, "get_phenology_stages", _stages)
-    monkeypatch.setattr(pipeline, "_fetch_gdd", _gdd, raising=False)
-
     async def _season_in_progress(parcel_id, tenant_id):
         return "2026-04-15"  # a sown crop; season resolution is not under test here
 
-    monkeypatch.setattr(pipeline.context_client, "resolve_season_start", _season_in_progress)
+    crop_from(monkeypatch, _crop, season=_season_in_progress)
+    monkeypatch.setattr(pipeline.context_client, "get_phenology_stages", _stages)
+    monkeypatch.setattr(pipeline, "_fetch_gdd", _gdd, raising=False)
 
 
 @pytest.mark.asyncio

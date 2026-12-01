@@ -981,14 +981,16 @@ async def trigger(
 
     # Same rule as the scheduled run: nothing to assess without a crop, and an unreadable
     # crop is not guessed. The next reading tries again.
+    # The same read as the scheduled run: species, variety and season start of the current cycle.
     try:
-        assigned_crop = await _read_assigned_crop(effective_parcel, tenant_id)
+        current_crop = await context_client.read_current_crop(effective_parcel, tenant_id)
     except context_client.CropUnavailable as exc:
         logger.warning("pipeline: crop unreadable tenant=%s parcel=%s — not assessed: %s",
                        tenant_id, effective_parcel, exc)
         return None
-    if not assigned_crop:
-        logger.info("pipeline: no crop on tenant=%s parcel=%s — not assessed", tenant_id, effective_parcel)
+    except context_client.CropNotAssessed as exc:
+        logger.info("pipeline: not assessed tenant=%s parcel=%s reason=%s",
+                    tenant_id, effective_parcel, exc.reason)
         return None
 
     logger.info(
@@ -999,11 +1001,11 @@ async def trigger(
     )
 
     # ── 1. Fetch context ─────────────────────────────────────────────────
-    # Resolve crop/variety from BioOrchestrator crop-context
+    # Management from BioOrchestrator crop-context (the crop itself comes from the cycle above)
     from app.services.context_client import get_crop_context as fetch_crop_context
 
-    species = "generic"
-    variety_name = None
+    species = current_crop.species
+    variety_name = current_crop.variety
     management = None
     crop_context = None
 
@@ -1013,11 +1015,6 @@ async def trigger(
             tenant_id=tenant_id,
         )
         if crop_context:
-            if crop_context.crop and crop_context.crop.eppo != "unknown":
-                species = crop_context.crop.eppo
-            elif crop_context.crop and crop_context.crop.name:
-                species = crop_context.crop.name
-            variety_name = crop_context.variety.name if crop_context.variety else None
             management = crop_context.management
             if crop_context.season and crop_context.season.gdd_accumulated:
                 gdd = crop_context.season.gdd_accumulated
@@ -1035,12 +1032,8 @@ async def trigger(
 
     # GDD with resolved season start (field-op reality > AgriCrop plan > default)
     gdd = None
-    season_start = None
+    season_start = current_crop.season_start
     try:
-        from app.services.context_client import resolve_season_start
-
-        season_start = await resolve_season_start(effective_parcel, tenant_id)
-
         gdd_base_temp = stage_table.base_temp if stage_table else 10.0
         gdd_upper_cutoff = stage_table.upper_cutoff if stage_table else None
         # No crop cycle in progress: no season to accumulate over.
@@ -1932,43 +1925,6 @@ async def _emit_assessment_side_effects(
         logger.warning("pipeline: parent composite aggregation failed for parcel %s — skipped: %s", effective_parcel, exc)
 
 
-async def _read_assigned_crop(parcel_id: str, tenant_id: str) -> dict | None:
-    """Read the parcel's assigned crop from Orion (AgriCrop via hasAgriCrop).
-
-    Returns ``{"species", "plantingDate", "variety"}`` or ``None`` when the
-    parcel has no assigned AgriCrop. Reuses ``context_client.get_agri_crop``
-    (which resolves ``hasAgriParcel``/``refAgriParcel`` and keyValues), then
-    extracts the species from the AgriCrop. Raises ``CropUnavailable`` when the
-    crop cannot be read: an unreadable crop is not a parcel without crop.
-    """
-    parcel_short = parcel_id.split(":")[-1] if parcel_id.startswith("urn:") else parcel_id
-    agri_crop = await context_client.get_agri_crop(parcel_short, tenant_id)
-    if not agri_crop:
-        return None
-
-    # Species: prefer cropSpecies, then EPPO agroVoc/cropType, then name.
-    species = (
-        agri_crop.get("cropSpecies")
-        or agri_crop.get("species")
-        or agri_crop.get("agriCropType")
-        or agri_crop.get("cropType")
-        or agri_crop.get("description")
-        or agri_crop.get("name")
-    )
-    if not species:
-        return None
-
-    variety = agri_crop.get("variety") or agri_crop.get("varietyName")
-    if isinstance(variety, dict):
-        variety = variety.get("value") or variety.get("object")
-
-    return {
-        "species": species,
-        "plantingDate": agri_crop.get("plantingDate") or agri_crop.get("datefrom"),
-        "variety": variety,
-    }
-
-
 async def _publish_assessment(entity: dict, tenant_id: str) -> bool:
     """Upsert an already-serialised CropHealthAssessment entity to Orion-LD.
 
@@ -2662,23 +2618,26 @@ async def compute_assessment(
     each zone runs the engine core with that zone's (consolidated) meteo. Each
     zone publishes a ``CropHealthZoneAssessment``; the parcel rollup
     (worst zone) publishes the legacy ``CropHealthAssessment`` so existing
-    consumers are untouched. Returns the rollup, or ``None`` when no crop.
-    Raises ``CropUnavailable`` when the crop cannot be read.
+    consumers are untouched. Returns the rollup. The crop is the crop
+    timeline's current cycle (``context_client.read_current_crop``).
+    Raises ``CropUnavailable`` when the crop cannot be read, and
+    ``CropNotAssessed`` (with its reason) when no crop is growing.
 
     In whole-parcel mode (no zones) behaviour is identical to the legacy
     parcel-level path: exactly one ``CropHealthAssessment`` write, no zone
     entities.
     """
-    crop = await _read_assigned_crop(parcel_id, tenant_id)
-    if not crop:
-        logger.info("compute_assessment: no crop on %s — skip", parcel_id)
-        return None
-
     parcel_short = parcel_id.split(":")[-1] if parcel_id.startswith("urn:") else parcel_id
-    species = crop["species"]
-    variety_name = crop.get("variety")
-    from app.services.context_client import resolve_season_start
-    season_start = await resolve_season_start(parcel_short, tenant_id)
+    # Species, variety and season start come from ONE cycle: the crop timeline's current one.
+    try:
+        crop = await context_client.read_current_crop(parcel_short, tenant_id)
+    except context_client.CropNotAssessed as exc:
+        logger.info("compute_assessment: not assessed tenant=%s parcel=%s reason=%s",
+                    tenant_id, parcel_id, exc.reason)
+        raise
+    species = crop.species
+    variety_name = crop.variety
+    season_start = crop.season_start
 
     # Seasonal GDD (authoritative stage source) — uses crop-specific base_temp/upper_cutoff
     thresholds = await parcel_site.get_parcel_stage_table(species, parcel_id, tenant_id)

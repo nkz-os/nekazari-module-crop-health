@@ -6,6 +6,7 @@ sowing is still planned, which modelled it from January into a late stage.
 import pytest
 
 from app.services import pipeline
+from tests.crop_fakes import crop_from
 from app.services.meteo_context import MeteoContext
 
 
@@ -41,9 +42,8 @@ async def test_not_sown_crop_has_zero_gdd_and_first_stage(monkeypatch):
     async def _meteo(*args, **kwargs):
         return MeteoContext(dominant_fidelity="unavailable")
 
-    monkeypatch.setattr(pipeline, "_read_assigned_crop", _read_crop, raising=False)
+    crop_from(monkeypatch, _read_crop, season=_no_season)
     monkeypatch.setattr(pipeline.context_client, "get_phenology_stages", _stages)
-    monkeypatch.setattr(pipeline.context_client, "resolve_season_start", _no_season)
     monkeypatch.setattr(pipeline, "_fetch_gdd", _gdd_must_not_run, raising=False)
     monkeypatch.setattr(pipeline, "_publish_assessment", _write, raising=False)
     monkeypatch.setattr(pipeline, "resolve_meteo_context", _meteo, raising=False)

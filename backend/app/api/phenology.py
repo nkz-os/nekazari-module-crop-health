@@ -233,6 +233,8 @@ async def phenology_status_sync(parcel_id: str, request: Request):
         assessment = await compute_assessment(parcel_id, tenant_id)
     except context_client.CropUnavailable:
         return {"status": "unavailable", "parcelId": parcel_id}
+    except context_client.CropNotAssessed as exc:
+        return {"status": "no_crop", "reason": exc.reason, "parcelId": parcel_id}
     if assessment is None:
         return {"status": "no_crop", "parcelId": parcel_id}
 

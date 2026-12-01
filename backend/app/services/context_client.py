@@ -16,6 +16,8 @@ from __future__ import annotations
 
 import logging
 import math
+import re
+from dataclasses import dataclass
 from typing import Any
 
 import httpx
@@ -308,71 +310,55 @@ class CropUnavailable(Exception):
     """The parcel's crop or crop cycle could not be read (not the same as having none)."""
 
 
-# Key: "tenant:parcel", Value: AgriCrop dict, or None when the parcel has no crop
-_agri_crop_cache: TTLCache[str, dict | None] = TTLCache(
-    maxsize=256,
-    ttl=300,  # 5 min
-)
+# ── Current crop (the crop timeline's current cycle) ───────────────────────
+class CropNotAssessed(Exception):
+    """The crop timeline answered, and there is no crop growing to assess; ``reason`` says why."""
+
+    def __init__(self, reason: str):
+        super().__init__(reason)
+        self.reason = reason
 
 
-async def get_agri_crop(
-    parcel_id: str,
-    tenant_id: str = "",
-) -> dict | None:
-    """Fetch AgriCrop entity for a parcel from Orion-LD.
+@dataclass(frozen=True)
+class CurrentCrop:
+    """The crop an assessment is about: species (EPPO), variety and season start, from one cycle."""
 
-    Returns:
-        Dict with AgriCrop fields (plantingDate, harvestDate, variety, etc.)
-        or None if no AgriCrop exists for this parcel.
-
-    Raises:
-        CropUnavailable: the read failed; nothing is cached.
-    """
-    cache_key = f"{tenant_id}:{parcel_id}"
-    if cache_key in _agri_crop_cache:
-        return _agri_crop_cache[cache_key]
-
-    settings = get_settings()
-    if not settings.orion_ld_url:
-        return None
-
-    client = OrionClient(tenant_id, base_url=settings.orion_ld_url, context_url=settings.orion_ld_context)
-    try:
-        entities = await client.query_entities(
-            type="AgriCrop",
-            q=f'hasAgriParcel==\"urn:ngsi-ld:AgriParcel:{parcel_id}\"|refAgriParcel==\"urn:ngsi-ld:AgriParcel:{parcel_id}\"',
-            limit=10,
-            options="keyValues",
-        )
-        if entities and isinstance(entities, list):
-            # Skip activation scaffolding placeholders (provenance == "placeholder")
-            # — they are subscription shims, not a real crop assignment.
-            real = next((e for e in entities if e.get("provenance") != "placeholder"), None)
-            if real:
-                _agri_crop_cache[cache_key] = real
-                return real
-    except Exception as exc:
-        logger.warning("Failed to fetch AgriCrop tenant=%s parcel=%s: %r", tenant_id, parcel_id, exc)
-        raise CropUnavailable(f"AgriCrop of {parcel_id}: {exc!r}") from exc
-    finally:
-        await client.close()
-
-    _agri_crop_cache[cache_key] = None
-    return None
+    species: str
+    variety: str | None
+    season_start: str | None
+    lifecycle: str | None
 
 
-# ── Season Start Resolution ─────────────────────────────────────────────────
-async def resolve_season_start(parcel_id: str, tenant_id: str) -> str | None:
-    """Degree-day accumulation start of the parcel's crop cycle in progress.
+# A start that is a fact; a planned start is not a sowing (same set as bioorch's in-season rule).
+_SOWN = ("actual", "declared")
 
-    The platform rule (SDK ``crop_cycles``) resolved over the broker by the SDK
-    (``fetch_crop_timeline``) — no core service in between. None when no crop
-    is growing (not sown yet or nothing assigned): a crop that is not in the
-    ground has accumulated nothing, and a calendar default would model it from
-    January.
+
+def _cycle_lifecycle(cycle: dict) -> str | None:
+    """The cycle's own lifecycle when declared; the species table's only when the cycle's is unknown."""
+    own = cycle.get("lifecycle")
+    return own if own in ("annual", "perennial") else cycle.get("species_lifecycle") or own
+
+
+# An EPPO code: what a catalogue crop must carry to be assessed (its name alone is not a species).
+_EPPO = re.compile(r"^[A-Z0-9]{5,6}$")
+
+
+def _variety(cycle: dict) -> str | None:
+    v = cycle.get("variety")
+    return v.strip() if isinstance(v, str) and v.strip() else None
+
+
+async def read_current_crop(parcel_id: str, tenant_id: str) -> CurrentCrop:
+    """The parcel's crop to assess, from ONE read of its crop timeline (SDK ``fetch_crop_timeline``).
+
+    The same order as bioorch's ``resolve_sown_crop``: a fallow or unidentified current cycle,
+    or one whose start is only planned, is not assessed; with no current cycle, a pending plan
+    is ``not_sown``. After a harvest the parcel stops only if the crop is known to be annual;
+    a perennial or unknown one is assessed as before, with no season in progress.
 
     Raises:
-        CropUnavailable: the cycle could not be read, so nobody knows if it was sown.
+        CropUnavailable: the timeline could not be read (never the same as no crop).
+        CropNotAssessed: there is no crop to assess; ``reason`` is a stable code.
     """
     settings = get_settings()
     urn = parcel_id if parcel_id.startswith("urn:") else f"urn:ngsi-ld:AgriParcel:{parcel_id}"
@@ -383,11 +369,40 @@ async def resolve_season_start(parcel_id: str, tenant_id: str) -> str | None:
     except Exception as e:
         logger.warning("crop cycle unreadable tenant=%s parcel=%s: %r", tenant_id, urn, e)
         raise CropUnavailable(f"crop cycle of {urn}: {e!r}") from e
-    if timeline is None:
+    if not isinstance(timeline, dict):
         raise CropUnavailable(f"crop cycle of {urn}: no answer")
-    if not timeline.get("current"):
-        return None
-    return (timeline.get("accumulation") or {}).get("start")
+
+    current = timeline.get("current")
+    if isinstance(current, dict):
+        kind = current.get("kind")
+        if kind == "fallow":
+            raise CropNotAssessed("fallow")
+        if kind == "unidentified" or not current.get("species"):
+            raise CropNotAssessed("crop_unidentified")
+        if (current.get("start") or {}).get("provenance") not in _SOWN:
+            raise CropNotAssessed("not_sown")
+        return CurrentCrop(
+            species=str(current["species"]),
+            variety=_variety(current),
+            season_start=(timeline.get("accumulation") or {}).get("start"),
+            lifecycle=_cycle_lifecycle(current),
+        )
+    if timeline.get("pending"):
+        raise CropNotAssessed("not_sown")
+    previous = timeline.get("previous")
+    if isinstance(previous, dict) and previous.get("species"):
+        if previous.get("kind") == "fallow":
+            raise CropNotAssessed("no_committed_crop")
+        if previous.get("kind") not in (None, "crop") or (
+                previous.get("crop") and not _EPPO.match(str(previous["species"]))):
+            raise CropNotAssessed("crop_unidentified")
+        if _cycle_lifecycle(previous) == "annual":
+            raise CropNotAssessed("season_ended")
+        return CurrentCrop(
+            species=str(previous["species"]), variety=_variety(previous),
+            season_start=None, lifecycle=_cycle_lifecycle(previous),
+        )
+    raise CropNotAssessed("no_committed_crop")
 
 
 def clear_phenology_cache() -> None:

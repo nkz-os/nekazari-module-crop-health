@@ -14,6 +14,7 @@ from app.schemas import MetricType, SoilProperties
 from app.services import pipeline
 from app.services.redis_state import ParcelReading, StoreError
 from app.services.zonation import Zone
+from tests.crop_fakes import use_current_crop
 
 NOW = datetime(2026, 7, 15, 12, 0, 0, tzinfo=timezone.utc).timestamp()
 TODAY = "2026-07-15"
@@ -120,10 +121,10 @@ def _setup(monkeypatch, *, wm=None, regional=None, soil=None, zones=None, eppo="
 
     monkeypatch.setattr(pipeline, "_now_ts", lambda: NOW)
     monkeypatch.setattr(pipeline.context_client, "get_crop_context", _crop, raising=False)
+    use_current_crop(monkeypatch, eppo)
     monkeypatch.setattr(pipeline.context_client, "get_phenology_stages", _stages)
     monkeypatch.setattr(pipeline.context_client, "get_soil_properties", _soil, raising=False)
     monkeypatch.setattr(pipeline.context_client, "_resolve_parcel_geometry", _geom, raising=False)
-    monkeypatch.setattr(pipeline.context_client, "resolve_season_start", _none, raising=False)
     monkeypatch.setattr(pipeline.context_client, "get_soil_susceptibility", _none, raising=False)
     monkeypatch.setattr(pipeline.context_client, "get_multiyear_vigor_anomaly", _none, raising=False)
     monkeypatch.setattr(pipeline.context_client, "get_penetrometer_data", _none, raising=False)

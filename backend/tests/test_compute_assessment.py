@@ -1,5 +1,6 @@
 import pytest
 from app.services import pipeline
+from tests.crop_fakes import crop_from
 from app.services import context_client
 
 
@@ -13,13 +14,14 @@ def _no_orion_cleanup(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_returns_none_when_no_crop(monkeypatch):
+async def test_no_crop_is_not_assessed_with_its_reason(monkeypatch):
     async def _read_crop(parcel_id, tenant_id):
         return None  # no hasAgriCrop
 
-    monkeypatch.setattr(pipeline, "_read_assigned_crop", _read_crop, raising=False)
-    out = await pipeline.compute_assessment("urn:ngsi-ld:AgriParcel:t:p1", "t")
-    assert out is None
+    crop_from(monkeypatch, _read_crop)
+    with pytest.raises(context_client.CropNotAssessed) as exc:
+        await pipeline.compute_assessment("urn:ngsi-ld:AgriParcel:t:p1", "t")
+    assert exc.value.reason == "no_committed_crop"
 
 
 
@@ -50,10 +52,9 @@ async def test_sets_stage_from_gdd_and_writes(monkeypatch):
     async def _write(entity, tenant_id):
         written["entity"] = entity
 
-    monkeypatch.setattr(pipeline, "_read_assigned_crop", _read_crop, raising=False)
+    crop_from(monkeypatch, _read_crop, season=_season_in_progress)
     monkeypatch.setattr(pipeline.context_client, "get_phenology_stages", _stages)
     monkeypatch.setattr(pipeline, "_fetch_gdd", _gdd, raising=False)
-    monkeypatch.setattr(pipeline.context_client, "resolve_season_start", _season_in_progress)
     monkeypatch.setattr(pipeline, "_publish_assessment", _write, raising=False)
 
     out = await pipeline.compute_assessment("urn:ngsi-ld:AgriParcel:t:p1", "t")
@@ -107,10 +108,9 @@ async def test_compute_assessment_surfaces_soil_suitability(monkeypatch):
         attach_calls.append((assessment, crop_context))
         _real_attach(assessment, crop_context)
 
-    monkeypatch.setattr(pipeline, "_read_assigned_crop", _read_crop, raising=False)
+    crop_from(monkeypatch, _read_crop, season=_season_in_progress)
     monkeypatch.setattr(pipeline.context_client, "get_phenology_stages", _stages)
     monkeypatch.setattr(pipeline, "_fetch_gdd", _gdd, raising=False)
-    monkeypatch.setattr(pipeline.context_client, "resolve_season_start", _season_in_progress)
     monkeypatch.setattr(pipeline, "_publish_assessment", _write, raising=False)
     monkeypatch.setattr(context_client, "get_crop_context", _get_crop_ctx)
     monkeypatch.setattr(pipeline, "attach_soil_suitability", _spy_attach)
@@ -147,10 +147,9 @@ async def test_scheduled_assessment_of_a_rainfed_parcel_carries_the_regime(monke
     async def _write(entity, tenant_id):
         written.append(entity)
 
-    monkeypatch.setattr(pipeline, "_read_assigned_crop", _read_crop, raising=False)
+    crop_from(monkeypatch, _read_crop, season=_season_in_progress)
     monkeypatch.setattr(pipeline.context_client, "get_phenology_stages", _stages)
     monkeypatch.setattr(pipeline, "_fetch_gdd", _gdd, raising=False)
-    monkeypatch.setattr(pipeline.context_client, "resolve_season_start", _season_in_progress)
     monkeypatch.setattr(pipeline, "_publish_assessment", _write, raising=False)
     monkeypatch.setattr(parcel_site, "resolve_parcel_site", _site)
 

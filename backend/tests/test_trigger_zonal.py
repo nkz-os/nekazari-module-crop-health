@@ -9,6 +9,7 @@ import types
 import pytest
 
 from app.services import pipeline
+from tests.crop_fakes import crop_unreadable, no_crop_to_assess, use_current_crop
 from app.services.zonation import Zone
 from app.schemas import Severity, MetricType
 
@@ -29,9 +30,6 @@ def _patch_trigger(monkeypatch, *, zones, device_coords):
     async def _stages(species):
         from app.schemas import StageTable
         return StageTable(stages={"vegetative": (90.0, 520.0)})
-
-    async def _crop(*a, **k):
-        return {"species": "TRZAX", "plantingDate": "2026-04-15"}
 
     async def _gdd(*a, **k):
         return {"gdd_total": 300.0}
@@ -62,7 +60,7 @@ def _patch_trigger(monkeypatch, *, zones, device_coords):
 
     monkeypatch.setattr(pipeline.context_client, "get_crop_context", _none, raising=False)
     monkeypatch.setattr(pipeline.context_client, "get_phenology_stages", _stages)
-    monkeypatch.setattr(pipeline.context_client, "get_agri_crop", _crop, raising=False)
+    use_current_crop(monkeypatch)
     monkeypatch.setattr(pipeline.context_client, "_resolve_parcel_coords", _coords, raising=False)
     monkeypatch.setattr(pipeline.context_client, "get_soil_properties", _soil, raising=False)
     monkeypatch.setattr(pipeline.context_client, "_resolve_parcel_geometry", _geom, raising=False)
@@ -243,10 +241,7 @@ async def _trigger():
 async def test_a_parcel_without_crop_is_not_assessed_by_its_sensors(monkeypatch):
     calls, published = _patch_trigger(monkeypatch, zones=[Zone("parcel", _Z0)], device_coords=(5, 5))
 
-    async def _no_crop(*a, **k):
-        return None
-
-    monkeypatch.setattr(pipeline.context_client, "get_agri_crop", _no_crop)
+    no_crop_to_assess(monkeypatch, "fallow")
 
     assert await _trigger() is None
     assert (calls, published) == ([], [])
@@ -256,10 +251,7 @@ async def test_a_parcel_without_crop_is_not_assessed_by_its_sensors(monkeypatch)
 async def test_a_parcel_whose_crop_cannot_be_read_is_not_assessed_by_its_sensors(monkeypatch):
     calls, published = _patch_trigger(monkeypatch, zones=[Zone("parcel", _Z0)], device_coords=(5, 5))
 
-    async def _unreadable(*a, **k):
-        raise pipeline.context_client.CropUnavailable("broker")
-
-    monkeypatch.setattr(pipeline.context_client, "get_agri_crop", _unreadable)
+    crop_unreadable(monkeypatch)
 
     assert await _trigger() is None
     assert (calls, published) == ([], [])

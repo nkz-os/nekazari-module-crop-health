@@ -48,7 +48,7 @@ async def _post_page(tenant: str, cursor, base_url: str, secret: str) -> dict:
 
 
 async def run_tenant(tenant: str, base_url: str, secret: str) -> dict:
-    cursor, totals = None, {"processed": 0, "written": 0, "errors": [], "failed_pages": 0}
+    cursor, totals = None, {"processed": 0, "written": 0, "errors": [], "failed_pages": 0, "not_assessed": {}}
     failures = 0
     while True:
         try:
@@ -66,6 +66,8 @@ async def run_tenant(tenant: str, base_url: str, secret: str) -> dict:
         totals["processed"] += page["processed"]
         totals["written"] += page["written"]
         totals["errors"].extend(page["errors"])
+        for reason, n in (page.get("not_assessed") or {}).items():
+            totals["not_assessed"][reason] = totals["not_assessed"].get(reason, 0) + n
         cursor = page["next_cursor"]
         if cursor is None:
             return totals

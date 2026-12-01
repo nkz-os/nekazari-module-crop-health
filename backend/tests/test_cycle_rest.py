@@ -15,11 +15,13 @@ URN_CROP = "urn:ngsi-ld:AgriCrop:tenant-a:c_1"
 
 def test_no_module_queries_agricrop_directly():
     """Crop cycles are read only through the SDK timeline; the module never queries AgriCrop itself."""
-    query = re.compile(r"""(type\s*=\s*|_query\(\s*)["']AgriCrop["']""")
+    query = re.compile(r"""(type\s*=\s*|_query\w*\(\s*(\w+\s*,\s*)?|query_entities\(\s*)["']AgriCrop["']|type=AgriCrop\b""")
     hits = [f"{p.relative_to(APP)}:{n}" for p in APP.rglob("*.py")
             for n, line in enumerate(p.read_text().splitlines(), 1) if query.search(line)]
     assert hits == []
-    assert query.search('client.query_entities(type="AgriCrop", q=x)')  # the pattern does catch one
+    for caught in ('client.query_entities(type="AgriCrop", q=x)', 'client.query_entities("AgriCrop")',
+                   '_query("AgriCrop", q, 10)', '_query_all(client, "AgriCrop")', 'f"{url}?type=AgriCrop&q={q}"'):
+        assert query.search(caught), caught  # the pattern does catch each form
 
 
 @pytest.mark.asyncio
@@ -76,6 +78,18 @@ def test_planned_crop_field_never_carries_a_urn():
     assert _planned_crop(tl, date(2026, 10, 26)) is None
     tl["pending"]["species"] = "TRZDU"
     assert _planned_crop(tl, date(2026, 10, 26))["species"] == "TRZDU"
+
+
+def test_planned_crop_agrees_with_the_worklist_on_fallow_and_catalogue_names():
+    from app.api.assessments import _planned_crop
+
+    day = date(2026, 10, 26)
+    start = {"date": "2026-11-10", "provenance": "planned"}
+    fallow = {"current": None, "pending": {"kind": "fallow", "species": "Barbecho", "start": start}}
+    assert _planned_crop(fallow, day) is None and _sow(fallow["pending"])["kind"] != "sow"
+    named = {"current": None, "pending": {"kind": "crop", "species": None, "crop": URN_CROP,
+                                          "crop_name": "Mezcla forrajera", "start": start}}
+    assert _planned_crop(named, day)["species"] == "Mezcla forrajera" and _sow(named["pending"])["kind"] == "sow"
 
 
 @pytest.mark.anyio

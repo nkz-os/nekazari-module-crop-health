@@ -15,6 +15,7 @@ class _Orion:
     entity_fail = False
     crop_fail = False
     delay = 0.0
+    timeline_delay = 0.0
     ctor_fail = False
     calls = 0
 
@@ -44,8 +45,8 @@ def _cycle(regime=None, kind="crop", provenance="actual"):
 
 async def _fake_timeline(tenant_id, parcel_id, at=None, **kw):
     """The crop timeline: ``_Orion.crops`` holds {slot: cycle}; ``crop_fail`` makes it unreadable."""
-    if _Orion.delay:
-        await asyncio.sleep(_Orion.delay)
+    if _Orion.delay or _Orion.timeline_delay:
+        await asyncio.sleep(_Orion.delay or _Orion.timeline_delay)
     if _Orion.crop_fail:
         raise RuntimeError("down")
     tl = {"current": None, "previous": None, "pending": None, "next": None,
@@ -58,7 +59,7 @@ async def _fake_timeline(tenant_id, parcel_id, at=None, **kw):
 def _env(monkeypatch):
     parcel_site._site_cache.clear()
     parcel_site._site_short.clear()
-    for k, v in dict(entity={}, crops={}, entity_fail=False, crop_fail=False, delay=0.0,
+    for k, v in dict(entity={}, crops={}, entity_fail=False, crop_fail=False, delay=0.0, timeline_delay=0.0,
                      ctor_fail=False, calls=0).items():
         setattr(_Orion, k, v)
     monkeypatch.setattr(parcel_site, "OrionClient", _Orion)
@@ -162,11 +163,23 @@ async def test_parcel_read_error_is_short_cached():
 
 @pytest.mark.asyncio
 async def test_slow_broker_hits_the_site_timeout(monkeypatch):
-    monkeypatch.setattr(parcel_site, "_TIMEOUT_S", 0.05)
+    monkeypatch.setattr(parcel_site, "_PARCEL_TIMEOUT_S", 0.05)
+    monkeypatch.setattr(parcel_site, "_TIMELINE_TIMEOUT_S", 0.05)
     _Orion.delay = 1.0
     site = await parcel_site.resolve_parcel_site("p1", "tenant-a")
     assert site == parcel_site.ParcelSite(None, None, None)
     assert "tenant-a:p1" in parcel_site._site_short
+
+
+@pytest.mark.asyncio
+async def test_a_slow_timeline_keeps_what_the_parcel_read_gave(monkeypatch):
+    monkeypatch.setattr(parcel_site, "_TIMELINE_TIMEOUT_S", 0.05)
+    _Orion.entity = {"location": {"type": "Point", "coordinates": [-1.6, 42.8]}, "irrigationSystemType": "secano"}
+    _Orion.crops = {"current": _cycle("drip")}
+    _Orion.timeline_delay = 1.0
+    site = await parcel_site.resolve_parcel_site("p1", "tenant-a")
+    assert site == parcel_site.ParcelSite(lat=42.8, lon=-1.6, regime="rainfed")
+    assert "tenant-a:p1" in parcel_site._site_short and "tenant-a:p1" not in parcel_site._site_cache
 
 
 @pytest.mark.asyncio

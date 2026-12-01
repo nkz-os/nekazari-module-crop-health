@@ -108,7 +108,7 @@ def readable_crop_text(value: Any) -> Optional[str]:
 
 def _pending_crop(pending: dict, lang: str) -> Optional[str]:
     """Readable name of a planned crop; never its catalogue URN nor the cycle's opaque id."""
-    names = pending.get("names") or {}
+    names = pending.get("names") if isinstance(pending.get("names"), dict) else {}
     for value in (names.get(lang), pending.get("crop_name"), pending.get("species")):
         if readable_crop_text(value):
             return value

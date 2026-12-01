@@ -30,7 +30,9 @@ _RAINFED_WORDS = frozenset({"secano", "rainfed", "dryland", "none"})
 _NEGATIONS = frozenset({"sin", "sense", "no", "non", "not", "without", "un"})
 _NEGATING_PREFIXES = ("non", "un")
 
-_TIMEOUT_S = 10.0  # the parcel read and the crop timeline (several broker queries), in parallel
+# Each read has its own budget, so a slow crop timeline (several broker queries) never discards the parcel read.
+_PARCEL_TIMEOUT_S = 5.0
+_TIMELINE_TIMEOUT_S = 10.0
 _site_cache: TTLCache[str, "ParcelSite"] = TTLCache(maxsize=512, ttl=3600)   # complete reads
 _site_short: TTLCache[str, "ParcelSite"] = TTLCache(maxsize=512, ttl=60)     # partial or failed reads
 
@@ -86,7 +88,8 @@ def _point(loc: Any) -> tuple[float, float] | None:
 async def _parcel_point_and_regime(client: Any, short: str, tenant_id: str) -> tuple[tuple | None, str | None, bool]:
     """(point, parcel regime, read ok) from the AgriParcel itself."""
     try:
-        entity = await client.get_entity(f"urn:ngsi-ld:AgriParcel:{short}", options="keyValues")
+        entity = await asyncio.wait_for(
+            client.get_entity(f"urn:ngsi-ld:AgriParcel:{short}", options="keyValues"), timeout=_PARCEL_TIMEOUT_S)
         entity = entity if isinstance(entity, dict) else {}
         regime = None
         for attr in ("irrigationSystemType", "irrigationRegime"):
@@ -95,15 +98,17 @@ async def _parcel_point_and_regime(client: Any, short: str, tenant_id: str) -> t
                 break
         return _point(entity.get("location")), regime, True
     except Exception as exc:  # noqa: BLE001
-        logger.warning("parcel_site: parcel unreadable tenant=%s parcel=%s: %s", tenant_id, short, exc)
+        logger.warning("parcel_site: parcel unreadable tenant=%s parcel=%s: %r", tenant_id, short, exc)
         return None, None, False
 
 
 async def _cycle_regime(short: str, tenant_id: str) -> tuple[str | None, bool]:
     """(regime of the parcel's crop cycle, read ok). No cycle is a complete answer with no regime."""
     try:
-        timeline = await context_client.read_crop_timeline(short, tenant_id)
-    except context_client.CropUnavailable:
+        timeline = await asyncio.wait_for(context_client.read_crop_timeline(short, tenant_id),
+                                          timeout=_TIMELINE_TIMEOUT_S)
+    except (context_client.CropUnavailable, asyncio.TimeoutError) as exc:
+        logger.warning("parcel_site: crop timeline unreadable tenant=%s parcel=%s: %r", tenant_id, short, exc)
         return None, False
     cycle = context_client.timeline_cycle(timeline) or {}
     return regime_word(cycle.get("irrigation_regime")), True
@@ -123,7 +128,8 @@ async def _read_site(client: Any, short: str, tenant_id: str) -> tuple[ParcelSit
 async def resolve_parcel_site(parcel_id: str, tenant_id: str) -> ParcelSite:
     """Point (centroid) and regime of a parcel; the crop's regime wins over the parcel's. Never raises.
 
-    Both reads run in parallel within one 10 s budget. A complete answer is cached for an hour; a partial or failed
+    Both reads run in parallel, each within its own budget (5 s parcel, 10 s timeline): what one read
+    gets is kept when the other fails or is slow. A complete answer is cached for an hour; a partial or failed
     one for 60 s only, so an error never fixes a wrong regime and a broker outage costs one timeout a minute.
     """
     short = parcel_id.split(":")[-1] if parcel_id.startswith("urn:") else parcel_id
@@ -135,7 +141,7 @@ async def resolve_parcel_site(parcel_id: str, tenant_id: str) -> ParcelSite:
     try:
         settings = get_settings()
         client = OrionClient(tenant_id, base_url=settings.orion_ld_url, context_url=settings.orion_ld_context)
-        site, complete = await asyncio.wait_for(_read_site(client, short, tenant_id), timeout=_TIMEOUT_S)
+        site, complete = await _read_site(client, short, tenant_id)
     except Exception as exc:  # noqa: BLE001 — incl. timeout and a failing constructor
         logger.warning("parcel_site: no site tenant=%s parcel=%s: %s", tenant_id, short, repr(exc))
         site, complete = ParcelSite(None, None, None), False

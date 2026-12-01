@@ -79,3 +79,46 @@ def evaluate_thermal_stress(
             result.severity = frost_severity
 
     return result
+
+
+# A minimum this far under the stage limit is critical (design ASSUMPTION, owner-approved 25-11).
+FROST_CRITICAL_MARGIN_C = 2.0
+
+
+def _stage_limit(stage: str | None, limits: list | None) -> float | None:
+    """Sourced frost limit of `stage` from crop-context's `frost_by_stage` rows, or None."""
+    if not stage:
+        return None
+    for row in limits or []:
+        if not isinstance(row, dict) or row.get("stage") != stage:
+            continue
+        value = row.get("threshold_c")
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return float(value)
+    return None
+
+
+def frost_verdict(
+    tmin_c: float | None,
+    stage: str | None,
+    limits: list | None,
+    fidelity: str = "regional_proxy",
+) -> ThermalResult | None:
+    """Verdict on yesterday's minimum air temperature for the crop's current stage.
+
+    No minimum → None. Minimum above 0 °C → no_stress. A frost (<= 0 °C) is judged only
+    against a sourced limit for that stage: at or under it → frost_damage (HIGH, CRITICAL
+    at FROST_CRITICAL_MARGIN_C or more under it); above it → frost_warning. No limit for
+    the stage → None: there is no default limit.
+    """
+    if tmin_c is None:
+        return None
+    if tmin_c > 0.0:
+        return ThermalResult(condition="no_stress", severity="LOW", data_fidelity=fidelity)
+    limit = _stage_limit(stage, limits)
+    if limit is None:
+        return None
+    if tmin_c <= limit:
+        severity = "CRITICAL" if limit - tmin_c >= FROST_CRITICAL_MARGIN_C else "HIGH"
+        return ThermalResult(condition="frost_damage", severity=severity, data_fidelity=fidelity)
+    return ThermalResult(condition="frost_warning", severity="MEDIUM", data_fidelity=fidelity)

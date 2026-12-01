@@ -31,22 +31,38 @@ class _Orion:
         return self.entity
 
     async def query_entities(self, **k):
-        if self.crop_fail:
-            raise RuntimeError("down")
-        return self.crops
+        raise AssertionError("the crop regime comes from the crop timeline, never from an AgriCrop query")
 
     async def close(self):
         return None
+
+
+def _cycle(regime=None, kind="crop", provenance="actual"):
+    return {"species": "TRZAX", "kind": kind, "irrigation_regime": regime,
+            "start": {"date": "2026-10-20", "provenance": provenance}}
+
+
+async def _fake_timeline(tenant_id, parcel_id, at=None, **kw):
+    """The crop timeline: ``_Orion.crops`` holds {slot: cycle}; ``crop_fail`` makes it unreadable."""
+    if _Orion.delay:
+        await asyncio.sleep(_Orion.delay)
+    if _Orion.crop_fail:
+        raise RuntimeError("down")
+    tl = {"current": None, "previous": None, "pending": None, "next": None,
+          "accumulation": {"start": "2026-01-01", "basis": "campaign_start"}}
+    tl.update(_Orion.crops or {})
+    return tl
 
 
 @pytest.fixture(autouse=True)
 def _env(monkeypatch):
     parcel_site._site_cache.clear()
     parcel_site._site_short.clear()
-    for k, v in dict(entity={}, crops=[], entity_fail=False, crop_fail=False, delay=0.0,
+    for k, v in dict(entity={}, crops={}, entity_fail=False, crop_fail=False, delay=0.0,
                      ctor_fail=False, calls=0).items():
         setattr(_Orion, k, v)
     monkeypatch.setattr(parcel_site, "OrionClient", _Orion)
+    monkeypatch.setattr(context_client, "fetch_crop_timeline", _fake_timeline)
     yield
     parcel_site._site_cache.clear()
     parcel_site._site_short.clear()
@@ -77,10 +93,42 @@ async def test_polygon_centroid_and_geoproperty_wrapper():
 
 
 @pytest.mark.asyncio
-async def test_crop_regime_wins_and_placeholder_is_skipped():
+async def test_the_cycle_regime_wins_over_the_parcel():
     _Orion.entity = {"location": {"type": "Point", "coordinates": [-1.6, 42.8]}, "irrigationSystemType": "drip"}
-    _Orion.crops = [{"provenance": "placeholder", "irrigationRegime": "drip"}, {"irrigationRegime": "secano"}]
+    _Orion.crops = {"current": _cycle("secano")}
     assert (await parcel_site.resolve_parcel_site("p1", "tenant-a")).regime == "rainfed"
+
+
+@pytest.mark.asyncio
+async def test_a_rainfed_cycle_stays_rainfed_with_no_agricrop_and_no_parcel_regime():
+    _Orion.entity = {"location": {"type": "Point", "coordinates": [-1.6, 42.8]}}
+    _Orion.crops = {"current": _cycle("rainfed")}
+    site = await parcel_site.resolve_parcel_site("p1", "tenant-a")
+    assert site.regime == "rainfed" and "tenant-a:p1" in parcel_site._site_cache
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("slot,provenance", [("pending", "planned"), ("previous", "actual"), ("next", "planned")])
+async def test_the_regime_of_a_planned_or_past_cycle_counts(slot, provenance):
+    _Orion.entity = {"irrigationSystemType": "drip"}
+    _Orion.crops = {slot: _cycle("secano", provenance=provenance)}
+    assert (await parcel_site.resolve_parcel_site("p1", "tenant-a")).regime == "rainfed"
+
+
+@pytest.mark.asyncio
+async def test_the_current_cycle_comes_before_a_plan():
+    _Orion.crops = {"current": _cycle("drip"), "next": _cycle("secano", provenance="planned")}
+    assert (await parcel_site.resolve_parcel_site("p1", "tenant-a")).regime == "irrigated"
+
+
+@pytest.mark.asyncio
+async def test_no_cycle_or_no_cycle_regime_keeps_the_parcel_regime_as_a_complete_answer():
+    _Orion.entity = {"irrigationSystemType": "drip"}
+    assert (await parcel_site.resolve_parcel_site("p1", "tenant-a")).regime == "irrigated"
+    assert "tenant-a:p1" in parcel_site._site_cache
+    parcel_site._site_cache.clear()
+    _Orion.crops = {"current": _cycle(None)}
+    assert (await parcel_site.resolve_parcel_site("p1", "tenant-a")).regime == "irrigated"
 
 
 @pytest.mark.asyncio
@@ -93,7 +141,7 @@ async def test_complete_read_is_cached_long():
 
 
 @pytest.mark.asyncio
-async def test_crop_read_error_is_short_cached_not_long():
+async def test_timeline_read_error_is_short_cached_not_long():
     _Orion.entity = {"location": {"type": "Point", "coordinates": [1.0, 2.0]}, "irrigationSystemType": "drip"}
     _Orion.crop_fail = True
     site = await parcel_site.resolve_parcel_site("p1", "tenant-a")

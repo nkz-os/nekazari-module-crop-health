@@ -99,10 +99,20 @@ def _high_alerts(alerts: Optional[list]) -> list[dict]:
     return [a for a in (alerts or []) if _severity(a) in ALERT_SEVERITIES]
 
 
+def readable_crop_text(value: Any) -> Optional[str]:
+    """A text a person can read: never a URN or a URL (catalogue ids are not crop names)."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    return None if value.startswith(("urn:", "http://", "https://")) else value
+
+
 def _pending_crop(pending: dict, lang: str) -> Optional[str]:
-    species = pending.get("species") or pending.get("crop_id") or pending.get("crop")
+    """Readable name of a planned crop; never its catalogue URN nor the cycle's opaque id."""
     names = pending.get("names") or {}
-    return names.get(lang) or species
+    for value in (names.get(lang), pending.get("crop_name"), pending.get("species")):
+        if readable_crop_text(value):
+            return value
+    return None
 
 
 def _when(iso: Optional[str], today: date) -> Optional[str]:
@@ -161,10 +171,11 @@ def actionable_jobs(*, assessment: Optional[dict], timeline: Optional[dict], agr
     planned = planned_cycle(timeline, today) or {}
     planned_date = _cycle_date(planned)
 
-    if status == "none" and (planned.get("species") or planned.get("crop_id") or planned.get("crop")):
+    planned_crop = _pending_crop(planned, lang) if planned.get("kind") != "fallow" else None
+    if status == "none" and planned_crop:
         detail: dict[str, Any] = {
-            "crop": _pending_crop(planned, lang),
-            "species": planned.get("species") or planned.get("crop_id") or planned.get("crop"),
+            "crop": planned_crop,
+            "species": readable_crop_text(planned.get("species")),
         }
         if agro:
             detail["workability"] = ((agro.get("semaphores") or {}).get("workability"))

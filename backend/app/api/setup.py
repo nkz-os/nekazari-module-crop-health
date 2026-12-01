@@ -31,8 +31,8 @@ router = APIRouter(prefix="/internal", tags=["internal"])
 INTERNAL_SECRET = get_settings().internal_service_secret
 
 # Entities owned by crop-health (design spec §3.3)
+# No AgriCrop: the crop comes from the parcel's crop timeline, never from a placeholder.
 PLACEHOLDER_ENTITIES = [
-    {"type": "AgriCrop", "id_suffix": "default"},
     {"type": "CropHealthAssessment", "id_suffix": "latest"},
 ]
 

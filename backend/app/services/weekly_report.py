@@ -272,16 +272,14 @@ def _figures_from_days(days: list[dict], *, base_temp: float, upper_cutoff: floa
 
 
 async def _base_temp(tenant_id: str, parcel_id: str) -> tuple[float, float | None]:
-    """Base temperature and Tmax cap of the parcel's crop, resolved as the assessment pipeline does."""
+    """Base temperature and Tmax cap of the crop the assessment is about (the crop timeline's cycle)."""
     species = "generic"
     try:
-        ctx = await context_client.get_crop_context(parcel_id=parcel_id, tenant_id=tenant_id)
-        if ctx and ctx.crop and ctx.crop.eppo != "unknown":
-            species = ctx.crop.eppo
-        elif ctx and ctx.crop and ctx.crop.name:
-            species = ctx.crop.name
-    except Exception as exc:  # noqa: BLE001 — same fail-safe as the pipeline: generic crop
-        logger.warning("weekly_report: crop context failed parcel=%s: %s", parcel_id, exc)
+        species = (await context_client.read_current_crop(parcel_id, tenant_id)).species
+    except context_client.CropNotAssessed as exc:
+        logger.info("weekly_report: no crop assessed tenant=%s parcel=%s reason=%s", tenant_id, parcel_id, exc.reason)
+    except Exception as exc:  # noqa: BLE001 — incl. CropUnavailable: same fail-safe as before, generic crop
+        logger.warning("weekly_report: crop unreadable tenant=%s parcel=%s: %s", tenant_id, parcel_id, exc)
     table = await context_client.get_phenology_stages(species)
     return (table.base_temp if table else 10.0), (table.upper_cutoff if table else None)
 

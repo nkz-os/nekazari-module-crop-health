@@ -30,7 +30,7 @@ _RAINFED_WORDS = frozenset({"secano", "rainfed", "dryland", "none"})
 _NEGATIONS = frozenset({"sin", "sense", "no", "non", "not", "without", "un"})
 _NEGATING_PREFIXES = ("non", "un")
 
-_TIMEOUT_S = 5.0
+_TIMEOUT_S = 10.0  # the parcel read and the crop timeline (several broker queries), in parallel
 _site_cache: TTLCache[str, "ParcelSite"] = TTLCache(maxsize=512, ttl=3600)   # complete reads
 _site_short: TTLCache[str, "ParcelSite"] = TTLCache(maxsize=512, ttl=60)     # partial or failed reads
 
@@ -83,41 +83,47 @@ def _point(loc: Any) -> tuple[float, float] | None:
     return None
 
 
-async def _read_site(client: Any, short: str, tenant_id: str) -> tuple[ParcelSite, bool]:
-    """(site, complete). ``complete`` is False when a read FAILED; an absent crop is a complete answer."""
-    complete = True
-    pt = None
-    parcel_regime = None
+async def _parcel_point_and_regime(client: Any, short: str, tenant_id: str) -> tuple[tuple | None, str | None, bool]:
+    """(point, parcel regime, read ok) from the AgriParcel itself."""
     try:
         entity = await client.get_entity(f"urn:ngsi-ld:AgriParcel:{short}", options="keyValues")
         entity = entity if isinstance(entity, dict) else {}
-        pt = _point(entity.get("location"))
+        regime = None
         for attr in ("irrigationSystemType", "irrigationRegime"):
-            parcel_regime = regime_word(entity.get(attr))
-            if parcel_regime:
+            regime = regime_word(entity.get(attr))
+            if regime:
                 break
+        return _point(entity.get("location")), regime, True
     except Exception as exc:  # noqa: BLE001
-        complete = False
         logger.warning("parcel_site: parcel unreadable tenant=%s parcel=%s: %s", tenant_id, short, exc)
-    crop_regime = None
+        return None, None, False
+
+
+async def _cycle_regime(short: str, tenant_id: str) -> tuple[str | None, bool]:
+    """(regime of the parcel's crop cycle, read ok). No cycle is a complete answer with no regime."""
     try:
-        rows = await client.query_entities(
-            type="AgriCrop",
-            q=(f'hasAgriParcel=="urn:ngsi-ld:AgriParcel:{short}"'
-               f'|refAgriParcel=="urn:ngsi-ld:AgriParcel:{short}"'),
-            limit=10, options="keyValues")
-        real = next((e for e in (rows or []) if isinstance(e, dict) and e.get("provenance") != "placeholder"), None)
-        crop_regime = regime_word((real or {}).get("irrigationRegime"))
-    except Exception as exc:  # noqa: BLE001
-        complete = False
-        logger.warning("parcel_site: crop unreadable tenant=%s parcel=%s: %s", tenant_id, short, exc)
-    return ParcelSite(pt[0] if pt else None, pt[1] if pt else None, crop_regime or parcel_regime), complete
+        timeline = await context_client.read_crop_timeline(short, tenant_id)
+    except context_client.CropUnavailable:
+        return None, False
+    cycle = context_client.timeline_cycle(timeline) or {}
+    return regime_word(cycle.get("irrigation_regime")), True
+
+
+async def _read_site(client: Any, short: str, tenant_id: str) -> tuple[ParcelSite, bool]:
+    """(site, complete). ``complete`` is False when a read FAILED; an absent crop is a complete answer.
+
+    The crop's regime is its cycle's (crop timeline), never a direct AgriCrop query.
+    """
+    (pt, parcel_regime, parcel_ok), (crop_regime, crop_ok) = await asyncio.gather(
+        _parcel_point_and_regime(client, short, tenant_id), _cycle_regime(short, tenant_id))
+    site = ParcelSite(pt[0] if pt else None, pt[1] if pt else None, crop_regime or parcel_regime)
+    return site, parcel_ok and crop_ok
 
 
 async def resolve_parcel_site(parcel_id: str, tenant_id: str) -> ParcelSite:
     """Point (centroid) and regime of a parcel; the crop's regime wins over the parcel's. Never raises.
 
-    Both reads share one 5 s budget. A complete answer is cached for an hour; a partial or failed
+    Both reads run in parallel within one 10 s budget. A complete answer is cached for an hour; a partial or failed
     one for 60 s only, so an error never fixes a wrong regime and a broker outage costs one timeout a minute.
     """
     short = parcel_id.split(":")[-1] if parcel_id.startswith("urn:") else parcel_id

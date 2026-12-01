@@ -107,7 +107,7 @@ def _flat(entity: dict | None) -> dict | None:
 
 def _planned_crop(timeline: dict | None, today: date) -> dict | None:
     planned = worklist.planned_cycle(timeline, today) or {}
-    species = planned.get("species")
+    species = worklist.readable_crop_text(planned.get("species"))
     if not species:
         return None
     out: dict = {"species": species}

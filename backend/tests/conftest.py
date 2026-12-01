@@ -28,6 +28,19 @@ def _no_parcel_site_lookup(request, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _no_crop_timeline_lookup(monkeypatch):
+    """The crop timeline is read from the broker; tests that exercise it serve their own,
+    the others see a parcel with no cycle (never a real connection)."""
+    from app.services import context_client
+
+    async def _empty(tenant_id, parcel_id, at=None, **kw):
+        return {"current": None, "previous": None, "pending": None, "next": None,
+                "accumulation": {"start": "2026-01-01", "basis": "campaign_start"}}
+
+    monkeypatch.setattr(context_client, "fetch_crop_timeline", _empty)
+
+
+@pytest.fixture(autouse=True)
 def _no_terrain_unit_lookup(monkeypatch):
     """Zone weather is crossed from weather-map terrain units read from the broker; tests that
     exercise it provide units, the others must not wait on a real connection."""

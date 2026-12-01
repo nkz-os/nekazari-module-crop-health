@@ -12,7 +12,7 @@ from fastapi import APIRouter, Query, Request
 from app.api.assessments import _fetch_assessment_entities
 from app.services.observation_medium import base_attribute, effective_medium, log_ignored, reading_allowed
 from app.config import get_settings
-from app.services import eo_reader, vegetation_monitoring
+from app.services import context_client, eo_reader, vegetation_monitoring, worklist
 from app.services.parcel_link import PARCEL_PREFIX, parcel_link_targets
 from nkz_platform_sdk.device_measurement import read_device_measurement
 from nkz_platform_sdk.orion import OrionClient
@@ -81,15 +81,19 @@ def _health_indicator(
     return "red"
 
 
-def _crop_code(crop: dict) -> str | None:
-    """EPPO code of a crop entity: its species when that is a code, else an explicit code.
+def _crop_code(cycle: dict) -> str | None:
+    """EPPO code of a crop cycle: its species when that is a code (a name or a concept URL is not one)."""
+    value = cycle.get("species")
+    return value if isinstance(value, str) and _EPPO_CODE.fullmatch(value) else None
 
-    Only a value shaped like an EPPO code counts (a concept URL is not one).
-    """
-    for value in (crop.get("species"), crop.get("eppoCode")):
-        if isinstance(value, str) and _EPPO_CODE.fullmatch(value):
-            return value
-    return None
+
+async def _crop_cycle(tenant_id: str, parcel_id: str) -> dict:
+    """The cycle the parcel is about (crop timeline), or {} when there is none or it cannot be read."""
+    try:
+        timeline = await context_client.read_crop_timeline(parcel_id, tenant_id)
+    except context_client.CropUnavailable:
+        return {}
+    return context_client.timeline_cycle(timeline) or {}
 
 
 # ── Public route (dispatches to list or detail) ──────────────────────────
@@ -240,8 +244,7 @@ async def _detail_sources(request: Request, parcelId: str) -> dict:
         finally:
             await orion.close()
 
-    # Query all sources in parallel with dual relationship check (hasAgriParcel|refAgriParcel)
-    rel_q = f'(hasAgriParcel=="{parcel_urn}"|refAgriParcel=="{parcel_urn}")'
+    # Query all sources in parallel; devices by any of their parcel relationships.
     device_q = (
         f'(controlledAsset=="{parcel_urn}"'
         f'|hasAgriParcel=="{parcel_urn}"'
@@ -261,7 +264,7 @@ async def _detail_sources(request: Request, parcelId: str) -> dict:
         _fetch_assessment_entities(tenant_id, parcelId),
         _query("Device", device_q, 20),
         _satellite(),
-        _query("AgriCrop", rel_q, 10),
+        _crop_cycle(tenant_id, parcelId),
         _query("WeatherObserved", f'locatedAt=="{parcel_urn}"', 5),
         return_exceptions=True,
     )
@@ -269,7 +272,7 @@ async def _detail_sources(request: Request, parcelId: str) -> dict:
     assessments = results[0] if not isinstance(results[0], BaseException) else []
     parcel_devices = results[1] if not isinstance(results[1], BaseException) else []
     satellite_obs = results[2] if not isinstance(results[2], BaseException) else []
-    agri_crops = results[3] if not isinstance(results[3], BaseException) else []
+    crop_cycle = results[3] if not isinstance(results[3], BaseException) else {}
     weather_obs = results[4] if not isinstance(results[4], BaseException) else []
     # Skip the per-parcel closed-day entity (dailySummary true): this picker
     # wants the running current-conditions station (#1043).
@@ -467,27 +470,25 @@ async def _detail_sources(request: Request, parcelId: str) -> dict:
     }
 
     # ── Crop ───────────────────────────────────────────────────────────
-    # Prefer the ACTIVE crop with a species over any empty placeholder
-    # (e.g. a legacy '...-default' AgriCrop with no species).
-    ac = next(
-        (a for a in agri_crops if a.get("species") or _crop_code(a)),
-        agri_crops[0] if agri_crops else {},
-    )
-    crop_code = _crop_code(ac)
-    crop_ok = bool(ac.get("species") or crop_code)
+    # The cycle the parcel is about (crop timeline); its name is readable text, never a catalogue URN.
+    crop_code = _crop_code(crop_cycle)
+    crop_label = (worklist.readable_crop_text(crop_cycle.get("crop_name"))
+                  or worklist.readable_crop_text(crop_cycle.get("species")))
+    crop_ok = bool(crop_label)
+    planting_date = (crop_cycle.get("start") or {}).get("date")
     phenology_stage = assessment.get("phenologyStage")
     crop = {
         "status": "ok" if crop_ok else "unavailable",
         "freshness": "fresh" if crop_ok else "none",
-        "lastDataAt": ac.get("plantingDate"),
-        "species": ac.get("species"),
+        "lastDataAt": planting_date,
+        "species": crop_label,
         "eppoCode": crop_code,
-        "variety": ac.get("variety"),
-        "plantingDate": ac.get("plantingDate"),
-        "harvestDate": ac.get("harvestDate"),
+        "variety": crop_cycle.get("variety"),
+        "plantingDate": planting_date,
+        "harvestDate": (crop_cycle.get("end") or {}).get("date"),
         "phenologyStage": phenology_stage,
         "gddProgressPct": None,
-        "source": "agri_crop" if crop_ok else "none",
+        "source": "crop_timeline" if crop_ok else "none",
     }
 
     # ── BioOrchestrator ────────────────────────────────────────────────

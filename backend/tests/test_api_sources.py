@@ -129,8 +129,10 @@ async def test_sources_list_park_owned_device_counts_for_parcel_only():
 
 
 @pytest.mark.anyio
-async def test_sources_detail_returns_source_status():
+async def test_sources_detail_returns_source_status(monkeypatch):
     """Detail endpoint returns per-source status for a single parcel."""
+    _serve_cycle(monkeypatch, current=_cycle("TRZAX", crop_name="Triticum aestivum", variety="Gazul",
+                                             start="2025-10-02"))
     with respx.mock as mock:
         mock.get(url__regex=r".*type=CropHealthAssessment.*hasAgriParcel.*").respond(json=[
             {
@@ -192,15 +194,6 @@ async def test_sources_detail_returns_source_status():
                 "backscatterVH": -14.0,
             },
         ])
-        mock.get(url__regex=r".*type=AgriCrop.*hasAgriParcel.*").respond(json=[
-            {
-                "id": "urn:ngsi-ld:AgriCrop:Parcela-4-2025-2026",
-                "plantingDate": "2025-10-02",
-                "species": "Triticum aestivum",
-                "eppoCode": "TRZAX",
-                "variety": "Gazul",
-            }
-        ])
 
         transport = ASGITransport(app=app)
         async with AsyncClient(transport=transport, base_url="http://test", headers=GATEWAY_HEADERS) as client:
@@ -229,6 +222,9 @@ async def test_sources_detail_returns_source_status():
             assert src["satellite"]["sar"]["lastDataAt"] == "2026-06-06"
             assert src["crop"]["status"] == "ok"
             assert src["crop"]["plantingDate"] == "2025-10-02"
+            assert (src["crop"]["species"], src["crop"]["eppoCode"], src["crop"]["variety"]) == (
+                "Triticum aestivum", "TRZAX", "Gazul")
+            assert src["crop"]["source"] == "crop_timeline"
 
 
 @pytest.mark.anyio
@@ -604,33 +600,77 @@ def test_freshness_of_a_bare_day():
     assert _freshness((today - timedelta(days=30)).isoformat()) == "none"
 
 
-async def _crop_source(agri_crop):
+def _cycle(species, *, crop_name=None, variety=None, start="2026-10-20", end=None, kind="crop", crop=None):
+    return {"species": species, "crop_name": crop_name, "variety": variety, "kind": kind, "crop": crop,
+            "start": {"date": start, "provenance": "actual"}, "end": {"date": end, "provenance": None}}
+
+
+def _serve_cycle(monkeypatch, **slots):
+    """The parcel's crop timeline with the given cycles (current, pending, previous, next); None = unreadable."""
+    from app.services import context_client
+
+    async def _timeline(tenant_id, parcel_id, at=None, **kw):
+        if slots.get("unreadable"):
+            return None
+        tl = {"current": None, "previous": None, "pending": None, "next": None,
+              "accumulation": {"start": "2026-01-01", "basis": "campaign_start"}}
+        tl.update(slots)
+        return tl
+
+    monkeypatch.setattr(context_client, "fetch_crop_timeline", _timeline)
+
+
+async def _crop_source(monkeypatch, **slots):
+    from app.api import sources
+
+    sources._detail_cache.clear()  # each case is its own parcel state
+    _serve_cycle(monkeypatch, **slots)
     with respx.mock as mock:
-        mock.get(url__regex=r".*type=AgriCrop.*hasAgriParcel.*").respond(json=[agri_crop])
         mock.get().respond(json=[])
         transport = ASGITransport(app=app)
         async with AsyncClient(transport=transport, base_url="http://test", headers=GATEWAY_HEADERS) as client:
-            resp = await client.get(f"/api/crop-health/sources?parcelId={agri_crop['id'].rsplit(':', 1)[-1]}")
+            resp = await client.get("/api/crop-health/sources?parcelId=p1")
+            assert not [c for c in mock.calls if "AgriCrop" in str(c.request.url)]  # no direct AgriCrop query
     return resp.json()["sources"]["crop"]
 
 
 @pytest.mark.anyio
-async def test_crop_code_comes_from_the_species_code():
-    crop = await _crop_source({"id": "urn:ngsi-ld:AgriCrop:acme:code1", "species": "TRZAX"})
-    assert (crop["status"], crop["eppoCode"]) == ("ok", "TRZAX")
+async def test_crop_code_comes_from_the_species_code(monkeypatch):
+    crop = await _crop_source(monkeypatch, current=_cycle("TRZAX"))
+    assert (crop["status"], crop["species"], crop["eppoCode"]) == ("ok", "TRZAX", "TRZAX")
 
 
 @pytest.mark.anyio
-async def test_crop_code_keeps_an_explicit_code_next_to_a_name():
-    crop = await _crop_source({"id": "urn:ngsi-ld:AgriCrop:acme:code2", "species": "wheat", "eppoCode": "TRZAX"})
+async def test_a_catalogue_crop_shows_its_name_never_its_urn(monkeypatch):
+    crop = await _crop_source(monkeypatch, current=_cycle("TRZAX", crop_name="wheat",
+                                                          crop="urn:ngsi-ld:AgriCrop:acme:TRZAX"))
     assert (crop["species"], crop["eppoCode"]) == ("wheat", "TRZAX")
 
 
 @pytest.mark.anyio
-async def test_a_concept_url_is_not_a_crop_code():
-    crop = await _crop_source({"id": "urn:ngsi-ld:AgriCrop:acme:code3",
-                               "eppoCode": "http://aims.fao.org/aos/agrovoc/c_7951"})
-    assert (crop["status"], crop["eppoCode"]) == ("unavailable", None)
+async def test_a_concept_url_is_not_a_crop_code(monkeypatch):
+    crop = await _crop_source(monkeypatch, current=_cycle("https://example.org/concept/c_1"))
+    assert (crop["status"], crop["species"], crop["eppoCode"]) == ("unavailable", None, None)
+
+
+@pytest.mark.anyio
+async def test_the_current_cycle_is_shown_not_an_older_one(monkeypatch):
+    crop = await _crop_source(monkeypatch, current=_cycle("PIBSX", start="2026-11-10"),
+                              previous=_cycle("TRZAX", start="2021-11-01", end="2022-07-01"))
+    assert (crop["species"], crop["plantingDate"], crop["harvestDate"]) == ("PIBSX", "2026-11-10", None)
+
+
+@pytest.mark.anyio
+async def test_a_harvested_cycle_shows_its_dates(monkeypatch):
+    crop = await _crop_source(monkeypatch, previous=_cycle("TRZAX", start="2025-11-01", end="2026-07-01"))
+    assert (crop["status"], crop["plantingDate"], crop["harvestDate"]) == ("ok", "2025-11-01", "2026-07-01")
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("slots", [{}, {"unreadable": True}])
+async def test_no_cycle_or_an_unreadable_timeline_is_unavailable(monkeypatch, slots):
+    crop = await _crop_source(monkeypatch, **slots)
+    assert (crop["status"], crop["source"]) == ("unavailable", "none")
 
 
 @pytest.mark.anyio

@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import logging
 
-from nkz_platform_sdk.crop_cycles import resolve_crop_cycles
-from nkz_platform_sdk.crop_timeline import CropDataUnavailable, load_crop_data, local_today
+from nkz_platform_sdk.crop_cycles import resolve_parcel_crops
+from nkz_platform_sdk.crop_timeline import CropDataUnavailable, load_parcel_crops, local_today
 from nkz_platform_sdk.orion import OrionClient
 
 from app.config import get_settings
@@ -18,9 +18,10 @@ async def load_parcel_cycles(tenant_id: str, parcel_urn: str) -> tuple[dict, lis
     settings = get_settings()
     client = OrionClient(tenant_id, base_url=settings.orion_ld_url, context_url=settings.orion_ld_context)
     try:
-        parcel, crops, ops = await load_crop_data(client, parcel_urn)
-        cycles = resolve_crop_cycles(parcel_urn, crops, ops, local_today(parcel)).to_dict()["cycles"]
-        return parcel, cycles
+        # Either stored shape (legacy AgriCrop per cycle, or catalogue crop + sowing operation).
+        data = await load_parcel_crops(client, parcel_urn)
+        cycles = resolve_parcel_crops(data, local_today(data.parcel)).to_dict()["cycles"]
+        return data.parcel, cycles
     except CropDataUnavailable as exc:
         logger.warning("harvest source unavailable tenant=%s parcel=%s: %s", tenant_id, parcel_urn, exc)
         return None

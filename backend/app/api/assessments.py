@@ -107,7 +107,11 @@ def _flat(entity: dict | None) -> dict | None:
 
 def _planned_crop(timeline: dict | None, today: date) -> dict | None:
     planned = worklist.planned_cycle(timeline, today) or {}
-    species = planned.get("species")
+    if planned.get("kind") == "fallow":  # same rule as the worklist: a fallow plan is not a crop to sow
+        return None
+    # The species code, else the catalogue crop's name (the screen's fallback text); never a URN or URL.
+    species = (worklist.readable_crop_text(planned.get("species"))
+               or worklist.readable_crop_text(planned.get("crop_name")))
     if not species:
         return None
     out: dict = {"species": species}

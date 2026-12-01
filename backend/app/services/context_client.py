@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import logging
 import math
+import re
 from dataclasses import dataclass
 from typing import Any
 
@@ -333,7 +334,13 @@ _SOWN = ("actual", "declared")
 
 
 def _cycle_lifecycle(cycle: dict) -> str | None:
-    return cycle.get("species_lifecycle") or cycle.get("lifecycle")
+    """The cycle's own lifecycle when declared; the species table's only when the cycle's is unknown."""
+    own = cycle.get("lifecycle")
+    return own if own in ("annual", "perennial") else cycle.get("species_lifecycle") or own
+
+
+# An EPPO code: what a catalogue crop must carry to be assessed (its name alone is not a species).
+_EPPO = re.compile(r"^[A-Z0-9]{5,6}$")
 
 
 def _variety(cycle: dict) -> str | None:
@@ -384,6 +391,11 @@ async def read_current_crop(parcel_id: str, tenant_id: str) -> CurrentCrop:
         raise CropNotAssessed("not_sown")
     previous = timeline.get("previous")
     if isinstance(previous, dict) and previous.get("species"):
+        if previous.get("kind") == "fallow":
+            raise CropNotAssessed("no_committed_crop")
+        if previous.get("kind") not in (None, "crop") or (
+                previous.get("crop") and not _EPPO.match(str(previous["species"]))):
+            raise CropNotAssessed("crop_unidentified")
         if _cycle_lifecycle(previous) == "annual":
             raise CropNotAssessed("season_ended")
         return CurrentCrop(

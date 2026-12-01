@@ -53,10 +53,11 @@ def _fresh_eo_cache():
 def _crop_on_every_parcel(request, monkeypatch):
     """Both paths assess only a parcel whose crop timeline has a current crop; tests that
     exercise that read provide it, the others get one (no season in progress)."""
+    from app.services import context_client, pipeline
+
+    pipeline._sensor_crop_skip.clear()  # a parcel skipped in one test is not skipped in the next
     if request.module.__name__.endswith("test_current_crop"):
         return
-
-    from app.services import context_client
 
     async def _crop(parcel_id, tenant_id=""):
         return context_client.CurrentCrop("TRZAX", None, None, "annual")

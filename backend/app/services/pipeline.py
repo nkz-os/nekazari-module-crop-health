@@ -23,6 +23,7 @@ import statistics
 from datetime import date, datetime, timedelta, timezone
 
 import httpx
+from cachetools import TTLCache
 from nkz_platform_sdk import auth as sdk_auth
 from nkz_platform_sdk.crypto import generate_hmac_signature
 
@@ -934,6 +935,22 @@ async def _stored_balance(
 _KNOWN_FIDELITIES = frozenset({"zone_specific", "parcel_inherited", "iot_sensor", "unavailable"})
 
 
+# Sensor path: a parcel not assessed (or whose crop could not be read) is not read again on
+# every reading. The run's own read is never cached.
+_SENSOR_SKIP_TTL_S = 300
+_sensor_crop_skip: TTLCache = TTLCache(maxsize=4096, ttl=_SENSOR_SKIP_TTL_S)
+
+
+def _crop_context_for(crop_context, species: str):
+    """bioorch's crop-context only when it is about the assessed crop (or names none)."""
+    crop = getattr(crop_context, "crop", None) if crop_context is not None else None
+    eppo = getattr(crop, "eppo", None)
+    if eppo and eppo != "unknown" and eppo != species:
+        logger.warning("pipeline: crop-context is about %s, the current cycle is %s — not used", eppo, species)
+        return None
+    return crop_context
+
+
 async def trigger(
     entity_id: str,
     metric_type: str,
@@ -979,18 +996,23 @@ async def trigger(
         logger.warning("Cannot resolve parcel for device %s — skipping", entity_id)
         return None
 
-    # Same rule as the scheduled run: nothing to assess without a crop, and an unreadable
-    # crop is not guessed. The next reading tries again.
     # The same read as the scheduled run: species, variety and season start of the current cycle.
+    # Nothing to assess without a crop growing, and an unreadable crop is not guessed. A parcel
+    # skipped is not read again on every reading: the answer is kept for a while.
+    skip_key = (tenant_id, effective_parcel)
+    if skip_key in _sensor_crop_skip:
+        return None
     try:
         current_crop = await context_client.read_current_crop(effective_parcel, tenant_id)
     except context_client.CropUnavailable as exc:
         logger.warning("pipeline: crop unreadable tenant=%s parcel=%s — not assessed: %s",
                        tenant_id, effective_parcel, exc)
+        _sensor_crop_skip[skip_key] = "unavailable"
         return None
     except context_client.CropNotAssessed as exc:
         logger.info("pipeline: not assessed tenant=%s parcel=%s reason=%s",
                     tenant_id, effective_parcel, exc.reason)
+        _sensor_crop_skip[skip_key] = exc.reason
         return None
 
     logger.info(
@@ -1010,10 +1032,10 @@ async def trigger(
     crop_context = None
 
     try:
-        crop_context = await fetch_crop_context(
+        crop_context = _crop_context_for(await fetch_crop_context(
             parcel_id=effective_parcel,
             tenant_id=tenant_id,
-        )
+        ), species)
         if crop_context:
             management = crop_context.management
             if crop_context.season and crop_context.season.gdd_accumulated:
@@ -1077,7 +1099,7 @@ async def trigger(
             irrigation_regime=irrigation_regime,
             phenology_source=crop_context.phenology_source if crop_context else "default",
             crop_species=species if species != "generic" else None,
-            crop_name=crop_context.crop.name if crop_context and crop_context.crop else None,
+            crop_name=species,
             variety_name=variety_name,
             phenology_stage=phenology.stage if phenology else None,
             gdd_accumulated=gdd,
@@ -2630,7 +2652,7 @@ async def compute_assessment(
     parcel_short = parcel_id.split(":")[-1] if parcel_id.startswith("urn:") else parcel_id
     # Species, variety and season start come from ONE cycle: the crop timeline's current one.
     try:
-        crop = await context_client.read_current_crop(parcel_short, tenant_id)
+        crop = await context_client.read_current_crop(parcel_id, tenant_id)
     except context_client.CropNotAssessed as exc:
         logger.info("compute_assessment: not assessed tenant=%s parcel=%s reason=%s",
                     tenant_id, parcel_id, exc.reason)
@@ -2667,9 +2689,9 @@ async def compute_assessment(
     root_depth_mm = _resolve_root_depth(species, gdd, None)
 
     # Crop context (cached 1h): the depletion fraction here, soil suitability below.
-    crop_context_obj = await context_client.get_crop_context(
+    crop_context_obj = _crop_context_for(await context_client.get_crop_context(
         parcel_id=parcel_id, tenant_id=tenant_id, gdd=gdd,
-    )
+    ), species)
     depletion_p = _resolve_depletion_fraction(crop_context_obj)
 
     # Daily soil water balance: stepped here, once per closed day, before the zones.

@@ -803,7 +803,8 @@ class CropHealthAssessment(BaseModel):
                 entity["soilSuitabilityConfidence"] = {"type": "Property", "value": ss.confidence}
             if ss.source:
                 entity["soilSuitabilitySource"] = {"type": "Property", "value": ss.source}
-            detail = {"ph": ss.ph, "texture": ss.texture, "drainage": ss.drainage}
+            # The broker refuses an empty array anywhere in a value (e.g. texture.preferred).
+            detail = _without_empty_lists({"ph": ss.ph, "texture": ss.texture, "drainage": ss.drainage})
             if any(v is not None for v in detail.values()):
                 entity["soilSuitabilityDetail"] = {"type": "Property", "value": detail}
         if self.water_stress_indicator is not None:
@@ -1030,6 +1031,20 @@ class SoilActual(BaseModel):
     depth_cm: str | None = None  # horizon range e.g. "0-5" from bioorch/soil module
     source: str = "unavailable"
     data_available: bool = False
+
+
+def _without_empty_lists(value: Any) -> Any:
+    """Drop object keys whose value is an empty list, at any depth (absent = none)."""
+    if isinstance(value, dict):
+        out = {}
+        for k, v in value.items():
+            v = _without_empty_lists(v)
+            if v != []:
+                out[k] = v
+        return out
+    if isinstance(value, list):
+        return [_without_empty_lists(v) for v in value]
+    return value
 
 
 class SoilSuitability(BaseModel):

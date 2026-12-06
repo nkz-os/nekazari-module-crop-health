@@ -623,6 +623,8 @@ _WATER_STRESS_OPTIONAL_ATTRS = (
     "cwsiValue", "vpdKpa", "cwsiDataFidelity", "cwsiTempSource",
     # A parcel re-assessed as rainfed (or with no known regime) must not keep an earlier need or regime.
     "irrigationMm", "irrigationRegime",
+    # Optional list attributes left out when empty (the broker refuses an empty array).
+    "compactionRiskFactors",
     # A parcel assessed whole after a zonal run of the same day must not keep naming a zone.
     "nkz:worstZoneId", "nkz:worstZoneRank", "nkz:zoneSpread",
 )

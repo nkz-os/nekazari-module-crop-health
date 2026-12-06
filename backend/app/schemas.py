@@ -708,7 +708,10 @@ class CropHealthAssessment(BaseModel):
             entity["compactionRiskLevel"] = {"type": "Property", "value": self.compaction_risk.risk_level}
             entity["compactionRiskScore"] = {"type": "Property", "value": self.compaction_risk.risk_score}
             entity["compactionSusceptibilityScore"] = {"type": "Property", "value": self.compaction_risk.susceptibility_score}
-            entity["compactionRiskFactors"] = {"type": "Property", "value": self.compaction_risk.contributing_factors}
+            # No factors: absent (the broker refuses an empty array; cleared on publish).
+            if self.compaction_risk.contributing_factors:
+                entity["compactionRiskFactors"] = {"type": "Property",
+                                                   "value": list(self.compaction_risk.contributing_factors)}
             entity["compactionMoistureWarning"] = {"type": "Property", "value": self.compaction_risk.moisture_warning}
             entity["compactionVigorConcern"] = {"type": "Property", "value": self.compaction_risk.vigor_concern}
             entity["compactionRequiresVerification"] = {"type": "Property", "value": self.compaction_risk.requires_field_verification}
@@ -809,7 +812,9 @@ class CropHealthAssessment(BaseModel):
             entity["waterStressMethod"] = {"type": "Property", "value": wi.method}
             if wi.phase_note is not None:
                 entity["waterStressPhaseNote"] = {"type": "Property", "value": wi.phase_note}
-            entity["waterStressReferenceSources"] = {"type": "Property", "value": list(wi.source_ids)}
+            # No sources: absent (the broker refuses an empty array; cleared on publish).
+            if wi.source_ids:
+                entity["waterStressReferenceSources"] = {"type": "Property", "value": list(wi.source_ids)}
         if self.water_stress_phase_basis is not None:
             entity["waterStressPhaseBasis"] = {"type": "Property", "value": self.water_stress_phase_basis}
         if self.cwsi is not None and self.cwsi.baseline_id is not None:

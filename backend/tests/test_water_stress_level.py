@@ -14,6 +14,7 @@ from app.schemas import (
     CropHealthAssessment, CWSIResult, CwsiBaseline, Severity, StageWaterFlags,
     WaterBalanceResult, WaterStress, WaterStressReference,
 )
+from app.api.assessment_mapper import map_entity_to_assessment
 from app.services import pipeline
 
 NOW = datetime(2026, 6, 1, 12, tzinfo=timezone.utc)
@@ -159,9 +160,10 @@ def test_orion_attrs_written_and_cleared():
     assert e["waterStressMethod"]["value"] == "cwsi_sensor"
     assert e["waterStressPhaseNote"]["value"] == "rdi"
     assert e["waterStressReferenceSources"]["value"] == ["s1", "s2"]
-    # no note, no sources: list is empty and the note attribute is absent (-> cleared)
+    # no note, no sources: both attributes absent (-> cleared); the broker refuses an empty array
     e2 = _assessment(water_stress_indicator=WaterStressIndicator("none", "balance", 0.0)).to_ngsi_ld()
-    assert e2["waterStressReferenceSources"]["value"] == [] and "waterStressPhaseNote" not in e2
+    assert "waterStressReferenceSources" not in e2 and "waterStressPhaseNote" not in e2
+    assert map_entity_to_assessment(e2)["waterStressReferenceSources"] == []
     for attr in ("waterStressLevel", "waterStressMethod", "waterStressPhaseNote", "waterStressReferenceSources"):
         assert attr in pipeline._WATER_STRESS_OPTIONAL_ATTRS
 

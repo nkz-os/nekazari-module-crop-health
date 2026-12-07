@@ -41,7 +41,9 @@ def test_irrigate_today_is_high_vibrate_with_today_id():
     assert _v(a, "severity") == "high" and _v(a, "urgency") == "vibrate"
     assert a["refEntity"] == {"type": "Relationship", "object": PURN}
     assert _v(a, "refEntityType") == "AgriParcel" and _v(a, "status") == "active"
-    assert a["observedAt"]["value"]
+    # SDM Alert issue time; observedAt is a reserved NGSI-LD name (PND-591).
+    assert "observedAt" not in a
+    assert a["dateIssued"]["value"]["@type"] == "DateTime" and a["dateIssued"]["value"]["@value"].endswith("Z")
     assert _v(a, "evaluationData") == {"kind": "irrigate", "when": "today", "detail": {}}
     assert _v(a, "action") == {"kind": "record_operation",
                                "params": {"parcelId": PURN, "kind": "irrigate"}}

@@ -77,7 +77,7 @@ def test_mapper_exposes_vpd():
 def test_mapper_reference_sources_always_a_list(stored, expected):
     e = _a(water_stress_indicator=WaterStressIndicator("mild", "balance", 0.1)).to_ngsi_ld()
     if stored is None:
-        e.pop("waterStressReferenceSources")
+        e.pop("waterStressReferenceSources", None)  # absent when there are no sources
     else:
         e["waterStressReferenceSources"] = {"type": "Property", "value": stored}
     assert map_entity_to_assessment(e)["waterStressReferenceSources"] == expected

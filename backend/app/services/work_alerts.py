@@ -158,8 +158,9 @@ def build_work_alert(tenant_id: str, row: dict, today: date) -> dict | None:
         "refEntity": {"type": "Relationship", "object": urn},
         "refEntityType": _prop("AgriParcel"),
         "status": _prop("active"),
-        "observedAt": {"type": "Property",
-                       "value": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")},
+        # SDM Alert issue time (observedAt is a reserved NGSI-LD name; PND-591).
+        "dateIssued": {"type": "Property", "value": {
+            "@type": "DateTime", "@value": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}},
         "evaluationData": _prop({"kind": kind, "when": when, "detail": detail}),
         "plain": _prop(_plain(kind, row, detail, when)),
         "urgency": _prop("vibrate" if vibrates else "silent"),

@@ -708,7 +708,10 @@ class CropHealthAssessment(BaseModel):
             entity["compactionRiskLevel"] = {"type": "Property", "value": self.compaction_risk.risk_level}
             entity["compactionRiskScore"] = {"type": "Property", "value": self.compaction_risk.risk_score}
             entity["compactionSusceptibilityScore"] = {"type": "Property", "value": self.compaction_risk.susceptibility_score}
-            entity["compactionRiskFactors"] = {"type": "Property", "value": self.compaction_risk.contributing_factors}
+            # No factors: absent (the broker refuses an empty array; cleared on publish).
+            if self.compaction_risk.contributing_factors:
+                entity["compactionRiskFactors"] = {"type": "Property",
+                                                   "value": list(self.compaction_risk.contributing_factors)}
             entity["compactionMoistureWarning"] = {"type": "Property", "value": self.compaction_risk.moisture_warning}
             entity["compactionVigorConcern"] = {"type": "Property", "value": self.compaction_risk.vigor_concern}
             entity["compactionRequiresVerification"] = {"type": "Property", "value": self.compaction_risk.requires_field_verification}
@@ -800,7 +803,8 @@ class CropHealthAssessment(BaseModel):
                 entity["soilSuitabilityConfidence"] = {"type": "Property", "value": ss.confidence}
             if ss.source:
                 entity["soilSuitabilitySource"] = {"type": "Property", "value": ss.source}
-            detail = {"ph": ss.ph, "texture": ss.texture, "drainage": ss.drainage}
+            # The broker refuses an empty array anywhere in a value (e.g. texture.preferred).
+            detail = _without_empty_lists({"ph": ss.ph, "texture": ss.texture, "drainage": ss.drainage})
             if any(v is not None for v in detail.values()):
                 entity["soilSuitabilityDetail"] = {"type": "Property", "value": detail}
         if self.water_stress_indicator is not None:
@@ -809,7 +813,9 @@ class CropHealthAssessment(BaseModel):
             entity["waterStressMethod"] = {"type": "Property", "value": wi.method}
             if wi.phase_note is not None:
                 entity["waterStressPhaseNote"] = {"type": "Property", "value": wi.phase_note}
-            entity["waterStressReferenceSources"] = {"type": "Property", "value": list(wi.source_ids)}
+            # No sources: absent (the broker refuses an empty array; cleared on publish).
+            if wi.source_ids:
+                entity["waterStressReferenceSources"] = {"type": "Property", "value": list(wi.source_ids)}
         if self.water_stress_phase_basis is not None:
             entity["waterStressPhaseBasis"] = {"type": "Property", "value": self.water_stress_phase_basis}
         if self.cwsi is not None and self.cwsi.baseline_id is not None:
@@ -1025,6 +1031,20 @@ class SoilActual(BaseModel):
     depth_cm: str | None = None  # horizon range e.g. "0-5" from bioorch/soil module
     source: str = "unavailable"
     data_available: bool = False
+
+
+def _without_empty_lists(value: Any) -> Any:
+    """Drop object keys whose value is an empty list, at any depth (absent = none)."""
+    if isinstance(value, dict):
+        out = {}
+        for k, v in value.items():
+            v = _without_empty_lists(v)
+            if v != []:
+                out[k] = v
+        return out
+    if isinstance(value, list):
+        return [_without_empty_lists(v) for v in value]
+    return value
 
 
 class SoilSuitability(BaseModel):

@@ -13,6 +13,11 @@ def test_owner_park_first_with_parcel():
     assert owner_from_link(link) == ("under_panel", P1, PARK)
 
 
+@pytest.mark.parametrize("park", ["urn:ngsi-ld:GreenEnergyGenerator:x", "urn:ngsi-ld:AgriSolarPark:x"])
+def test_owner_park_sdm_and_old_type(park):
+    assert owner_from_link({"object": [park, P1]}) == ("under_panel", P1, park)
+
+
 def test_owner_park_only():
     assert owner_from_link({"object": [PARK]}) == ("under_panel", None, PARK)
 

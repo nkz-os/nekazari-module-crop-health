@@ -30,7 +30,10 @@ def parcel_link_target(link) -> str:
 
 UNDER_PANEL = "under_panel"
 OPEN_FIELD = "open_field"
-PARK_PREFIX = "urn:ngsi-ld:AgriSolarPark:"
+# A solar park is a GreenEnergyGenerator (SDM); AgriSolarPark is the old own type,
+# still read while its entities are recreated.
+PARK_PREFIXES = ("urn:ngsi-ld:GreenEnergyGenerator:", "urn:ngsi-ld:AgriSolarPark:")
+PARK_PREFIX = PARK_PREFIXES[1]  # kept for importers of the old name
 PARCEL_PREFIX = "urn:ngsi-ld:AgriParcel:"
 
 
@@ -46,7 +49,7 @@ def owner_from_link(link) -> tuple[str, str | None, str | None] | None:
     if not targets:
         return None
     first = targets[0]
-    if first.startswith(PARK_PREFIX):
+    if first.startswith(PARK_PREFIXES):
         parcel = next((t for t in targets[1:] if t.startswith(PARCEL_PREFIX)), None)
         return (UNDER_PANEL, parcel, first)
     if first.startswith(PARCEL_PREFIX):

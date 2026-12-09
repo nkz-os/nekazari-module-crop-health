@@ -348,6 +348,34 @@ def _variety(cycle: dict) -> str | None:
     return v.strip() if isinstance(v, str) and v.strip() else None
 
 
+async def read_crop_timeline(parcel_id: str, tenant_id: str) -> dict:
+    """The parcel's crop timeline (SDK ``fetch_crop_timeline``). Raises ``CropUnavailable`` when it cannot be read."""
+    settings = get_settings()
+    urn = parcel_id if parcel_id.startswith("urn:") else f"urn:ngsi-ld:AgriParcel:{parcel_id}"
+    try:
+        timeline = await fetch_crop_timeline(
+            tenant_id, urn, base_url=settings.orion_ld_url, context_url=settings.orion_ld_context,
+        )
+    except Exception as e:
+        logger.warning("crop cycle unreadable tenant=%s parcel=%s: %r", tenant_id, urn, e)
+        raise CropUnavailable(f"crop cycle of {urn}: {e!r}") from e
+    if not isinstance(timeline, dict):
+        raise CropUnavailable(f"crop cycle of {urn}: no answer")
+    return timeline
+
+
+def timeline_cycle(timeline: dict) -> dict | None:
+    """The cycle the parcel is about, sown or not: current, the overdue plan, the previous one, the next plan.
+
+    On an assessed parcel it is the cycle ``read_current_crop`` assesses.
+    """
+    for key in ("current", "pending", "previous", "next"):
+        cycle = timeline.get(key)
+        if isinstance(cycle, dict):
+            return cycle
+    return None
+
+
 async def read_current_crop(parcel_id: str, tenant_id: str) -> CurrentCrop:
     """The parcel's crop to assess, from ONE read of its crop timeline (SDK ``fetch_crop_timeline``).
 
@@ -360,18 +388,7 @@ async def read_current_crop(parcel_id: str, tenant_id: str) -> CurrentCrop:
         CropUnavailable: the timeline could not be read (never the same as no crop).
         CropNotAssessed: there is no crop to assess; ``reason`` is a stable code.
     """
-    settings = get_settings()
-    urn = parcel_id if parcel_id.startswith("urn:") else f"urn:ngsi-ld:AgriParcel:{parcel_id}"
-    try:
-        timeline = await fetch_crop_timeline(
-            tenant_id, urn, base_url=settings.orion_ld_url, context_url=settings.orion_ld_context,
-        )
-    except Exception as e:
-        logger.warning("crop cycle unreadable tenant=%s parcel=%s: %r", tenant_id, urn, e)
-        raise CropUnavailable(f"crop cycle of {urn}: {e!r}") from e
-    if not isinstance(timeline, dict):
-        raise CropUnavailable(f"crop cycle of {urn}: no answer")
-
+    timeline = await read_crop_timeline(parcel_id, tenant_id)
     current = timeline.get("current")
     if isinstance(current, dict):
         kind = current.get("kind")

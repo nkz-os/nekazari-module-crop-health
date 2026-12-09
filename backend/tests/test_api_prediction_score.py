@@ -165,6 +165,8 @@ def test_invalid_inputs(client, log, source):
 
 @pytest.mark.anyio
 async def test_load_parcel_cycles(monkeypatch):
+    from nkz_platform_sdk.crop_cycles import ParcelCropData
+
     class FakeClient:
         def __init__(self, *a, **k):
             pass
@@ -177,19 +179,53 @@ async def test_load_parcel_cycles(monkeypatch):
     async def down(client, urn):
         raise CropDataUnavailable("down")
 
-    monkeypatch.setattr(harvest_source, "load_crop_data", down)
+    monkeypatch.setattr(harvest_source, "load_parcel_crops", down)
     assert await harvest_source.load_parcel_cycles("tenant-a", URN) is None
 
     parcel = {"id": URN, "area": 8.0}
 
     async def ok(client, urn):
-        return parcel, [], []
+        return ParcelCropData(parcel=parcel, operations=(), legacy_crops=())
 
-    monkeypatch.setattr(harvest_source, "load_crop_data", ok)
+    monkeypatch.setattr(harvest_source, "load_parcel_crops", ok)
     assert await harvest_source.load_parcel_cycles("tenant-a", URN) == (parcel, [])
 
     async def broken(client, urn):
         raise ValueError("unexpected shape")
 
-    monkeypatch.setattr(harvest_source, "load_crop_data", broken)
+    monkeypatch.setattr(harvest_source, "load_parcel_crops", broken)
     assert await harvest_source.load_parcel_cycles("tenant-a", URN) is None
+
+
+@pytest.mark.anyio
+async def test_load_parcel_cycles_reads_the_catalogue_shape(monkeypatch):
+    """A cycle opened by a sowing of a catalogue crop (no AgriCrop per cycle) is a harvest-source cycle."""
+    from nkz_platform_sdk.crop_cycles import ParcelCropData
+
+    class FakeClient:
+        def __init__(self, *a, **k):
+            pass
+
+        async def close(self):
+            pass
+
+    wheat = {"id": "urn:ngsi-ld:AgriCrop:tenant-a:TRZAX", "type": "AgriCrop", "name": "wheat",
+             "relatedSource": {"application": "urn:ngsi-ld:AgriApp:tenant-a:eppo-gd", "applicationEntityId": "TRZAX"}}
+    sowing = {"id": "urn:ngsi-ld:AgriParcelOperation:tenant-a:s1", "type": "AgriParcelOperation",
+              "hasAgriParcel": URN, "operationType": "sowing", "status": "completed",
+              "endedAt": "2025-11-05T10:00:00Z", "hasAgriCrop": wheat["id"]}
+    harvest = {"id": "urn:ngsi-ld:AgriParcelOperation:tenant-a:h1", "type": "AgriParcelOperation",
+               "hasAgriParcel": URN, "operationType": "harvesting", "status": "completed",
+               "endedAt": "2026-07-01T10:00:00Z", "hasSowingOperation": sowing["id"]}
+    parcel = {"id": URN, "area": 8.0}
+
+    async def catalogue(client, urn):
+        return ParcelCropData(parcel=parcel, operations=(sowing, harvest), legacy_crops=(),
+                              crops={wheat["id"]: wheat}, products={})
+
+    monkeypatch.setattr(harvest_source, "OrionClient", FakeClient)
+    monkeypatch.setattr(harvest_source, "load_parcel_crops", catalogue)
+    got_parcel, cycles = await harvest_source.load_parcel_cycles("tenant-a", URN)
+    assert got_parcel["area"] == 8.0
+    assert [(c["species"], c["start"]["date"], c["end"]["date"]) for c in cycles] == [
+        ("TRZAX", "2025-11-05", "2026-07-01")]

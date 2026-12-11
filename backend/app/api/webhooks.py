@@ -5,7 +5,7 @@ Endpoint: POST /webhooks/fiware-sensors
 
 Processes DeviceMeasurement notifications for:
 - leafTemperature (IR sensor → CWSI pipeline)
-- trunkDiameter (dendrómetro → MDS pipeline)
+- stemDiameter / trunkDiameter (dendrómetro → MDS pipeline)
 - soilMoisture (TDR probe → water balance pipeline)
 
 Processing is async: the webhook returns 204 immediately and
@@ -39,8 +39,14 @@ _TRACKED_ATTRIBUTES = {
     "airTemperature": MetricType.AIR_TEMPERATURE,
     "relativeHumidity": MetricType.RELATIVE_HUMIDITY,
     "photosyntheticPhotonFluxDensity": MetricType.PAR,
+    "photosyntheticallyActiveRadiation": MetricType.PAR,
     "solarRadiation": MetricType.SOLAR_RADIATION,
 }
+
+
+# The shrinkage engine works in micrometres: UN/CEFACT unit of a stem diameter -> factor.
+_MICROMETRE = "4H"
+_STEM_DIAMETER_TO_MICROMETRE = {_MICROMETRE: 1.0, "MMT": 1000.0}
 
 
 def _reject_unauthenticated_notify(headers) -> HTTPException | None:
@@ -133,6 +139,17 @@ async def receive_sensor_data(
         metric_type = _TRACKED_ATTRIBUTES.get(metric_name)
         if metric_type is None:
             continue
+
+        if metric_name == "stemDiameter":
+            factor = _STEM_DIAMETER_TO_MICROMETRE.get(unit_code)
+            if factor is None:
+                # Never guessed: a wrong unit would read as a different stress level.
+                logger.warning(
+                    "reading dropped (unit missing or unknown): tenant=%s device=%s attribute=%s unit=%s",
+                    tenant_id, device_id, metric_name, unit_code,
+                )
+                continue
+            value, unit_code = value * factor, _MICROMETRE
 
         background_tasks.add_task(
             _ingest_reading,

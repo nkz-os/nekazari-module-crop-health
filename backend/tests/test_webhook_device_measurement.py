@@ -233,6 +233,45 @@ def test_stem_diameter_feeds_trunk_window(fake_redis, triggers):
     assert [t["metric_type"] for t in triggers] == ["trunkDiameter"]
 
 
+@pytest.mark.parametrize("value,unit,micrometres", [(15.5, "MMT", 15500.0), (15500.0, "4H", 15500.0)])
+def test_stem_diameter_reaches_the_engine_in_micrometres(fake_redis, triggers, records, value, unit, micrometres):
+    """The shrinkage engine works in micrometres whatever unit the sensor publishes."""
+    _post({"data": [_dm("stemDiameter", value, unit=unit)]})
+    assert fake_redis.readings[0][3] == pytest.approx(micrometres)
+    assert records[0]["value"] == pytest.approx(micrometres)
+    assert records[0]["unit_code"] == "4H"
+
+
+@pytest.mark.parametrize("unit", [None, "C62", "MTR"])
+def test_stem_diameter_without_a_known_unit_is_dropped_and_logged(
+    fake_redis, triggers, records, caplog, unit
+):
+    with caplog.at_level("WARNING", logger="app.api.webhooks"):
+        assert _post({"data": [_dm("stemDiameter", 15.5, unit=unit)]}).status_code == 204
+    assert fake_redis.readings == []
+    assert triggers == []
+    assert records == []
+    assert [r for r in caplog.records if DEVICE_URN in r.getMessage() and str(unit) in r.getMessage()]
+
+
+def test_one_unusable_stem_diameter_does_not_stop_the_others(fake_redis, triggers):
+    _post({"data": [_dm("stemDiameter", 15.5, unit=None), _dm("leafTemperature", 28.0)]})
+    assert [r[1] for r in fake_redis.readings] == ["leafTemperature"]
+
+
+@pytest.mark.parametrize("unit", [None, "4H", "MMT"])
+def test_trunk_diameter_is_stored_as_published(fake_redis, triggers, unit):
+    _post({"data": [_dm("trunkDiameter", 1234.0, unit=unit)]})
+    assert fake_redis.readings[0][3] == 1234.0
+
+
+def test_official_par_name_lands_in_the_same_window(fake_redis, triggers, records):
+    _post({"data": [_dm("photosyntheticallyActiveRadiation", 640.0, unit=None)]})
+    assert [r[1] for r in fake_redis.readings] == ["photosyntheticPhotonFluxDensity"]
+    assert [r["metric"] for r in records] == ["photosyntheticPhotonFluxDensity"]
+    assert triggers == []
+
+
 def test_read_measurement_returns_unit_code():
     from app.api.webhooks import _read_measurement
 

@@ -21,6 +21,7 @@ REQUIRED_MEDIUM: dict[str, str] = {
     "airTemperature": "ambientAir",
     "relativeHumidity": "ambientAir",
     "photosyntheticPhotonFluxDensity": "ambientAir",
+    "photosyntheticallyActiveRadiation": "ambientAir",
     "solarRadiation": "ambientAir",
     "soilMoisture": "soil",
     "leafTemperature": "plant",
@@ -31,7 +32,10 @@ _UNDER_STRUCTURE = "ambientAirUnderStructure"
 # Metrics the under-panel context of a solar-park device legitimately reads in the air
 # below the structure (shade / under-panel stress engines keep their own context).
 _AIR_METRICS = frozenset(
-    {"airTemperature", "relativeHumidity", "photosyntheticPhotonFluxDensity", "solarRadiation"}
+    {
+        "airTemperature", "relativeHumidity", "photosyntheticPhotonFluxDensity",
+        "photosyntheticallyActiveRadiation", "solarRadiation",
+    }
 )
 _CONTEXT_KEYS = ("observationContext", "https://nkz-os.org/ns/observationContext")
 _OVERRIDE_KEYS = ("channelOverrides", "https://nkz-os.org/ns/channelOverrides")

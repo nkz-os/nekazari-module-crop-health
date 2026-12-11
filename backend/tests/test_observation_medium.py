@@ -19,6 +19,7 @@ def _dev(medium=None, overrides=None, **extra):
 @pytest.mark.parametrize("attr,medium", [
     ("airTemperature", "ambientAir"), ("relativeHumidity", "ambientAir"),
     ("photosyntheticPhotonFluxDensity", "ambientAir"), ("solarRadiation", "ambientAir"),
+    ("photosyntheticallyActiveRadiation", "ambientAir"),
     ("soilMoisture", "soil"),
     ("leafTemperature", "plant"), ("trunkDiameter", "plant"), ("stemDiameter", "plant"),
 ])
@@ -30,6 +31,7 @@ def test_required_medium_accepted(attr, medium):
     ("airTemperature", "ambientAirUnderStructure"), ("airTemperature", "enclosedAir"),
     ("airTemperature", "equipment"), ("soilMoisture", "ambientAir"),
     ("leafTemperature", "soil"), ("trunkDiameter", "ambientAir"),
+    ("photosyntheticallyActiveRadiation", "ambientAirUnderStructure"),
 ])
 def test_other_medium_rejected(attr, wrong):
     assert om.reading_allowed(_dev(wrong), attr) is False
@@ -79,6 +81,7 @@ def test_untracked_attribute_not_governed():
 def test_under_structure_air_ok_only_for_park_owned_device():
     park = _dev("ambientAirUnderStructure", controlledAsset="urn:ngsi-ld:AgriSolarPark:acme:p1")
     assert om.reading_allowed(park, "airTemperature") is True
+    assert om.reading_allowed(park, "photosyntheticallyActiveRadiation") is True
     assert om.reading_allowed(park, "soilMoisture") is False
     parcel_owned = _dev("ambientAirUnderStructure", controlledAsset="urn:ngsi-ld:AgriParcel:acme:f1")
     assert om.reading_allowed(parcel_owned, "airTemperature") is False

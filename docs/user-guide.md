@@ -65,7 +65,7 @@ Los tres indicadores se combinan en una **severidad global** (LOW → MEDIUM →
 
 - Mide la contracción/expansión del tronco en micrómetros
 - Se instala en un tronco representativo del cultivo
-- El datalogger debe publicar en MQTT con atributo `trunkDiameter` en µm
+- El datalogger debe publicar en MQTT con atributo `stemDiameter`, en mm o µm y con su unidad declarada (`trunkDiameter`, siempre en µm, se sigue aceptando)
 
 #### 3. Sonda de suelo TDR
 

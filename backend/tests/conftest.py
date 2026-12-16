@@ -40,6 +40,22 @@ def _no_terrain_unit_lookup(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _kc_of_the_phenology_params(request, monkeypatch):
+    """Tests that do not exercise bioorch's Kc curve get the constant Kc of their own params."""
+    if request.module.__name__.endswith("test_crop_kc_paths"):
+        return
+
+    from app.services import context_client, pipeline
+    from app.services.crop_kc import CropKc
+
+    async def _constant(species, season_start, gdd_by_day, table, phenology, *a, **k):
+        value = getattr(phenology, "kc", None) or context_client._DEFAULT_PARAMS.kc
+        return CropKc(lambda day: value)
+
+    monkeypatch.setattr(pipeline, "_resolve_crop_kc", _constant)
+
+
+@pytest.fixture(autouse=True)
 def _fresh_eo_cache():
     """Satellite observations are cached per target for a few minutes; each test starts empty."""
     from app.services import eo_reader

@@ -89,7 +89,7 @@ def make_irrigation(data=None, result="ok"):
 async def advance(redis, fetch, fetch_irrigation=None, today=TODAY):
     return await advance_daily_balance(
         redis, TENANT, PARCEL, soil=SOIL, root_depth_mm=ROOT, depletion_p=P,
-        kc=1.0, today=today, fetch=fetch, fetch_irrigation=fetch_irrigation,
+        kc_on=lambda day: 1.0, today=today, fetch=fetch, fetch_irrigation=fetch_irrigation,
     )
 
 

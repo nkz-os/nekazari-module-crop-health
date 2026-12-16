@@ -12,7 +12,7 @@ vi.mock('./ZoneHealthPanel', () => ({ default: () => null }));
 
 import CropHealthDetailTabs, { formatBaselineC, recommendationHints } from './CropHealthDetailTabs';
 
-const render = (extra: Record<string, unknown>) =>
+const render = (extra: Record<string, unknown>, initialTab: 'water' | 'plant' = 'water') =>
   renderToStaticMarkup(
     <CropHealthDetailTabs
       parcelId="p1"
@@ -91,6 +91,33 @@ describe('formatBaselineC', () => {
   it('formats a baseline', () => {
     expect(formatBaselineC(2)).toBe('2.0°C');
     expect(formatBaselineC(7.04)).toBe('7.0°C');
+  });
+});
+
+describe('CropHealthDetailTabs crop coefficient', () => {
+  const render = (extra: Record<string, unknown>, initialTab: 'water' | 'plant' = 'water') =>
+    renderToStaticMarkup(
+      <CropHealthDetailTabs
+        parcelId="p1"
+        assessment={{ parcelId: 'p1', overallSeverity: 'LOW', ...extra } as never}
+        phenology={{ kc: 1.15, mds_ref: 150 } as never}
+        initialTab={initialTab}
+        trend={[]} correlation={[]} correlationStats={null}
+      />,
+    );
+  it("shows the assessed day's Kc, not the species' mid-season one", () => {
+    const h = render({ kc: 0.7 }, 'plant');
+    expect(h).toContain('0.70');
+    expect(h).not.toContain('1.15');
+  });
+  it('shows no Kc when the assessment has none', () => {
+    const h = render({ kc: null }, 'plant');
+    expect(h).toContain('Kc');
+    expect(h).not.toContain('1.15');
+  });
+  it('says why there is no water balance, only when the backend gives the reason', () => {
+    expect(render({ soilWaterReason: 'no_crop_coefficient' })).toContain('detail.noBalance.no_crop_coefficient');
+    expect(render({})).not.toContain('detail.noBalance');
   });
 });
 

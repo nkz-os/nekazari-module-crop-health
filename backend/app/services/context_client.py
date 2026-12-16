@@ -17,6 +17,7 @@ from __future__ import annotations
 import logging
 import math
 import re
+from datetime import date
 from dataclasses import dataclass
 from typing import Any
 
@@ -53,6 +54,8 @@ _stages_cache: TTLCache[Any, StageTable] = TTLCache(
     maxsize=256,
     ttl=get_settings().phenology_cache_ttl,
 )
+# bioorch's Kc curves; a failed request is not kept.
+_kc_curve_cache: TTLCache[Any, dict] = TTLCache(maxsize=512, ttl=3600)
 
 _POINT_DECIMALS = 2  # ~1 km: enough for a province-level calendar, and the cache key
 
@@ -183,6 +186,41 @@ def _parse_water_stress_reference(raw: Any, species: str) -> WaterStressReferenc
             species, str(exc).splitlines()[0] if str(exc) else type(exc).__name__,
         )
         return None
+
+
+async def get_kc_curve(
+    species: str, sowing: date | None, *, lat: float | None = None, lon: float | None = None,
+    irrigation: str | None = None,
+) -> dict | None:
+    """bioorch's answer for the crop's Kc curve; None when it cannot be read (never a default)."""
+    settings = get_settings()
+    if not settings.bioorchestrator_url:
+        return None
+    params: dict[str, str] = {"species": species}
+    if sowing is not None:
+        params["sowing"] = sowing.isoformat()
+    if lat is not None and lon is not None:
+        params["lat"], params["lon"] = str(round(float(lat), _POINT_DECIMALS)), str(round(float(lon), _POINT_DECIMALS))
+    if irrigation in ("rainfed", "irrigated"):
+        params["irrigation"] = irrigation
+    key = tuple(sorted(params.items()))
+    cached = _kc_curve_cache.get(key)
+    if cached is not None:
+        return cached
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            resp = await client.get(f"{settings.bioorchestrator_url}/api/graph/crop-coefficient-curve", params=params)
+        if resp.status_code != 200:
+            logger.warning("get_kc_curve: HTTP %d for %s", resp.status_code, species)
+            return None
+        body = resp.json()
+    except Exception as exc:  # noqa: BLE001 — unreadable, and said so
+        logger.warning("get_kc_curve failed for %s: %s", species, exc)
+        return None
+    if not isinstance(body, dict):
+        return None
+    _kc_curve_cache[key] = body
+    return body
 
 
 async def get_phenology_params(

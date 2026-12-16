@@ -328,7 +328,7 @@ async def test_zone_path_uses_zone_series_and_gdd():
         "phenology": PhenologyParams(stage="flowering", water_stress_reference=_ref()),
         "thresholds": StageTable(stages=dict(TABLE)), "gdd": 450.0, "species": "generic",
         "variety_name": None, "now": NOW, "season_start": "2026-03-01",
-        "soil": SoilProperties(), "root_depth_mm": 600.0,
+        "soil": SoilProperties(), "root_depth_mm": 600.0, "kc_value": 0.85,
     }
     with patch.object(pipeline, "_fetch_ndvi_series", _series_by_zone), \
          patch.object(pipeline, "resolve_meteo_context", _meteo):

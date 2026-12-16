@@ -68,7 +68,7 @@ async def test_fetch_gdd_reads_signed_daily_totals(env, monkeypatch):
         base_temp=8.0, upper_cutoff=28.0,
     )
 
-    assert result == {"gdd_total": 450.0, "days_count": 13}
+    assert result == {"gdd_total": 450.0, "days_count": 13, "daily": {}}
     assert captured["url"] == "http://wx:8000/api/weather/parcel/p1/daily"
     assert captured["params"] == {
         "start": "2026-10-01", "end": "2026-10-13", "fill": "open_meteo",
@@ -164,7 +164,7 @@ async def test_fetch_gdd_sends_gdd_method_and_cutoff_when_asked(env, monkeypatch
     result = await pipeline._fetch_gdd("t", "2026-10-01", "p1", base_temp=0.0, upper_cutoff=26.0,
                                        gdd_method="aquacrop_m3")
 
-    assert result == {"gdd_total": 900.0, "days_count": 13}
+    assert result == {"gdd_total": 900.0, "days_count": 13, "daily": {}}
     assert captured["params"]["gdd_method"] == "aquacrop_m3"
     assert captured["params"]["upper_cutoff"] == "26.0"
 

@@ -33,6 +33,7 @@ interface CropHealthDetailTabsProps {
   parcelId: string;
   assessment: AssessmentData | null;
   phenology: PhenologyParams | null;
+  initialTab?: DetailTab;
   trend: TrendPoint[];
   correlation: CorrelationPoint[];
   correlationStats: CorrelationStats | null;
@@ -192,9 +193,10 @@ const CropHealthDetailTabs: React.FC<CropHealthDetailTabsProps> = ({
   zones = [],
   isWholeParcel = true,
   parcelValues = {},
+  initialTab = 'water',
 }) => {
   const { t, i18n } = useTranslation('crop-health');
-  const [activeTab, setActiveTab] = useState<DetailTab>('water');
+  const [activeTab, setActiveTab] = useState<DetailTab>(initialTab);
 
   if (!assessment) {
     // A parcel without an assessment (e.g. just drawn or imported from the cadastre)
@@ -298,6 +300,15 @@ const CropHealthDetailTabs: React.FC<CropHealthDetailTabsProps> = ({
               {assessment.waterBalanceDeficit > 0 ? '+' : ''}{assessment.waterBalanceDeficit.toFixed(1)}mm
             </span>
           )}
+        </MetricSection>
+      )}
+
+      {assessment.soilWaterReason && (
+        <MetricSection>
+          <span className="text-xs text-nkz-text-secondary font-medium uppercase tracking-wider block mb-1">
+            {t('detail.soilReservoir')}
+          </span>
+          <p className="text-xs text-nkz-text-muted">{t(`detail.noBalance.${assessment.soilWaterReason}`)}</p>
         </MetricSection>
       )}
 
@@ -506,7 +517,7 @@ const CropHealthDetailTabs: React.FC<CropHealthDetailTabsProps> = ({
             {t('contextPanel.phenologyParamsLabel')}
           </span>
           <div className="grid grid-cols-2 gap-1 text-center text-xs">
-            <div><span className="text-nkz-text-muted">Kc</span><br /><strong className="text-nkz-text-primary">{phenology.kc?.toFixed(2)}</strong></div>
+            <div><span className="text-nkz-text-muted">Kc</span><br /><strong className="text-nkz-text-primary">{assessment.kc?.toFixed(2) ?? '—'}</strong></div>
             <div><span className="text-nkz-text-muted">MDS ref</span><br /><strong className="text-nkz-text-primary">{phenology.mds_ref?.toFixed(0)}µm</strong></div>
           </div>
           {phenology.provenance && (

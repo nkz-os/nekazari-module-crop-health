@@ -116,6 +116,7 @@ def map_entity_to_assessment(entity: dict[str, Any]) -> dict[str, Any]:
     """Build the full API assessment object from an Orion keyValues entity."""
     parcel = extract_parcel_id(entity)
     sw_mm = prop_value(entity, "soilWaterMm")
+    kc = prop_value(entity, "kc")
     awc_mm = prop_value(entity, "soilAWCmm")
     sw_ratio = prop_value(entity, "soilWaterRatio")
 
@@ -283,6 +284,12 @@ def map_entity_to_assessment(entity: dict[str, Any]) -> dict[str, Any]:
         "soilAWCmm": awc_mm,
         "soilWaterRatio": sw_ratio,
         "soilWaterBalance": soil_water_balance,
+        "kc": kc,
+        # Written with the balance: an assessed crop without either has no coefficient curve.
+        "soilWaterReason": (
+            "no_crop_coefficient"
+            if sw_mm is None and kc is None and prop_value(entity, "cropSpecies") else None
+        ),
         "waterloggingRiskLevel": wl_level,
         "waterloggingSaturationHours": prop_value(entity, "waterloggingSaturationHours"),
         "waterloggingRisk": waterlogging_risk,

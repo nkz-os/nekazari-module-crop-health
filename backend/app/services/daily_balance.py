@@ -171,7 +171,7 @@ async def advance_daily_balance(
     soil,
     root_depth_mm: float,
     depletion_p: float,
-    kc: float,
+    kc_on,
     today: date,
     fetch,
     fetch_irrigation=None,
@@ -182,6 +182,8 @@ async def advance_daily_balance(
     wp: float | None = None,
 ) -> SoilWaterBalanceResult | None:
     """Replay the stored balance from its anchor up to yesterday; None when nothing trustworthy exists.
+
+    ``kc_on(day)`` gives each day's crop coefficient.
 
     ``fetch_irrigation=None`` means no irrigation source (every day 0 mm).
 
@@ -289,7 +291,7 @@ async def advance_daily_balance(
                     gap = day
                     break
                 result = step_day(
-                    sw, precip, et0, kc, soil, root_depth_mm, depletion_p,
+                    sw, precip, et0, kc_on(day), soil, root_depth_mm, depletion_p,
                     irrigation_mm=irrigation.get(day.isoformat(), 0.0),
                 )
                 sw = result.sw_mm

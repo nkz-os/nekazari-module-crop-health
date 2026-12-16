@@ -63,6 +63,7 @@ from app.schemas import (
 )
 from app.services import context_client, eo_reader, parcel_site
 from app.services.context_client import get_phenology_params
+from app.services.crop_kc import UNREACHABLE, CropKc, crop_kc
 from app.services.daily_balance import (
     DAY_FLOWS,
     SPINUP_DAYS,
@@ -623,24 +624,35 @@ _WATER_STRESS_OPTIONAL_ATTRS = (
     "cwsiValue", "vpdKpa", "cwsiDataFidelity", "cwsiTempSource",
     # A parcel re-assessed as rainfed (or with no known regime) must not keep an earlier need or regime.
     "irrigationMm", "irrigationRegime",
+    # A crop without a coefficient must not keep the one of an earlier run.
+    "kc",
     # Optional list attributes left out when empty (the broker refuses an empty array).
     "compactionRiskFactors",
     # A parcel assessed whole after a zonal run of the same day must not keep naming a zone.
     "nkz:worstZoneId", "nkz:worstZoneRank", "nkz:zoneSpread",
 )
+# Published together with the soil water balance, the first one always.
+_BALANCE_ATTRS = (
+    "soilWaterMm", "soilAWCmm", "soilWaterRatio", "soilWaterConfidence", "soilStressLevel", "soilRAWmm",
+    "depletionFractionP", "stressCoefficientKs", "actualETmm", "deepPercolationMm",
+    "waterBalanceDeficit", "waterDeficitMm", "waterloggingRiskLevel", "waterloggingSaturationHours",
+    "waterloggingExcessMm", "waterloggingDrainageRateMmH",
+)
 _AIR_TEMP_RANGE_C = (-50.0, 60.0)
 _RH_RANGE_PCT = (0.0, 100.0)
 
 
-async def _clear_stale_water_stress(entity: dict, tenant_id: str) -> None:
+async def _clear_stale_water_stress(entity: dict, tenant_id: str, *, zone: bool = False) -> None:
     """Delete the optional attributes the payload omitted (best-effort).
 
     Orion merges on upsert, so an omitted attribute would keep its earlier value
     next to a newer fidelity. 404 (already absent) is success; any other failure
-    is logged and never fails the publish.
+    is logged and never fails the publish. A ``zone`` entity only carries the balance group.
     """
-    missing = [a for a in _WATER_STRESS_OPTIONAL_ATTRS if a not in entity]
-    if not missing or not tenant_id:
+    optional = () if zone else _WATER_STRESS_OPTIONAL_ATTRS
+    missing = [a for a in optional if a not in entity]
+    no_balance = _BALANCE_ATTRS[0] not in entity
+    if not (missing or no_balance) or not tenant_id:
         return
     try:
         from nkz_platform_sdk.orion import OrionClient
@@ -654,15 +666,27 @@ async def _clear_stale_water_stress(entity: dict, tenant_id: str) -> None:
     except Exception as exc:  # noqa: BLE001 -- must not fail the publish
         logger.warning("pipeline: cannot clear stale water stress on %s: %s", entity.get("id"), exc)
         return
+
+    async def delete(attr: str) -> bool:
+        """False only when the attribute was not there."""
+        try:
+            await client.delete_entity_attr(entity["id"], attr)
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code == 404:
+                return False
+            logger.warning("pipeline: delete %s on %s failed: %s", attr, entity.get("id"), exc)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("pipeline: delete %s on %s failed: %s", attr, entity.get("id"), exc)
+        return True
+
     try:
         for attr in missing:
-            try:
-                await client.delete_entity_attr(entity["id"], attr)
-            except httpx.HTTPStatusError as exc:
-                if exc.response.status_code != 404:
-                    logger.warning("pipeline: delete %s on %s failed: %s", attr, entity.get("id"), exc)
-            except Exception as exc:  # noqa: BLE001
-                logger.warning("pipeline: delete %s on %s failed: %s", attr, entity.get("id"), exc)
+            await delete(attr)
+        # Most entities without a balance never had one: the first attribute tells.
+        if no_balance and await delete(_BALANCE_ATTRS[0]):
+            for attr in _BALANCE_ATTRS[1:]:
+                if attr not in entity:
+                    await delete(attr)
     finally:
         try:
             await client.close()
@@ -895,9 +919,45 @@ async def _correct_from_open_field(
     return corrected
 
 
+async def _resolve_crop_kc(
+    species: str, season_start, gdd_by_day: dict[date, float], table, phenology,
+    parcel_id: str, tenant_id: str, today: date,
+) -> CropKc:
+    """Each day's Kc for the parcel's crop, from bioorch's curve."""
+    sowing = _cycle_day(season_start)
+    site = await parcel_site.resolve_parcel_site(parcel_id, tenant_id)
+    curve = await context_client.get_kc_curve(
+        species, sowing, lat=site.lat, lon=site.lon, irrigation=site.regime)
+    res = crop_kc(
+        curve, sowing, gdd_by_day, table, today,
+        phenology.kc if phenology else context_client._DEFAULT_PARAMS.kc,
+    )
+    if res.on is None:
+        logger.warning("crop_kc: no coefficient tenant=%s parcel=%s species=%s reason=%s",
+                       tenant_id, parcel_id, species, res.reason)
+    return res
+
+
+def _cycle_day(raw) -> date | None:
+    if isinstance(raw, date):
+        return raw
+    try:
+        return date.fromisoformat(str(raw)[:10]) if raw else None
+    except ValueError:
+        return None
+
+
+def _with_kc_confidence(
+    balance: SoilWaterBalanceResult | None, kc: CropKc
+) -> SoilWaterBalanceResult | None:
+    if balance is None or not (kc.low or kc.on is None):
+        return balance
+    return dataclasses.replace(balance, soil_moisture_confidence="low")
+
+
 async def _stored_balance(
     redis_state, tenant_id: str, parcel_id: str, soil, root_depth_mm: float,
-    depletion_p: float, today: date,
+    depletion_p: float, today: date, zone_id: str | None = None,
 ) -> SoilWaterBalanceResult | None:
     """The stored daily state read as today's balance, without stepping it.
 
@@ -907,7 +967,8 @@ async def _stored_balance(
     if redis_state is None:
         return None
     try:
-        state = await redis_state.get_balance_state(tenant_id, parcel_id)
+        state = await redis_state.get_balance_state(
+            tenant_id, parcel_id, **({"zone_id": zone_id} if zone_id else {}))
     except StoreError as exc:
         logger.warning("daily_balance: state unreadable for %s/%s, no balance: %s", tenant_id, parcel_id, exc)
         return None
@@ -1056,6 +1117,7 @@ async def trigger(
 
     # GDD with resolved season start (field-op reality > AgriCrop plan > default)
     gdd = None
+    gdd_by_day: dict[date, float] = {}
     season_start = current_crop.season_start
     try:
         gdd_base_temp = stage_table.base_temp if stage_table else 10.0
@@ -1069,6 +1131,7 @@ async def trigger(
         ) if season_start else None
         if gdd_data and gdd_data.get("gdd_total"):
             gdd = float(gdd_data["gdd_total"])
+        gdd_by_day = (gdd_data or {}).get("daily") or {}
     except Exception as exc:
         logger.warning("pipeline: GDD fetch failed for parcel %s — proceeding without GDD: %s", effective_parcel, exc)
 
@@ -1093,6 +1156,9 @@ async def trigger(
     et0_fidelity = meteo.fidelity.get("et0_mm", "unavailable")
 
     now = datetime.fromtimestamp(now_ts, tz=timezone.utc)
+    kc = await _resolve_crop_kc(
+        species, season_start, gdd_by_day, stage_table, phenology, effective_parcel, tenant_id, now.date())
+    kc_value = kc.on(now.date() - timedelta(days=1)) if kc.on else None
 
     def _mk_assessment(zone: Zone | None) -> CropHealthAssessment:
         a = CropHealthAssessment(
@@ -1105,7 +1171,7 @@ async def trigger(
             variety_name=variety_name,
             phenology_stage=phenology.stage if phenology else None,
             gdd_accumulated=gdd,
-            kc=phenology.kc if phenology else None,
+            kc=kc_value,
             management=management,
         )
         if zone is not None:
@@ -1130,9 +1196,12 @@ async def trigger(
 
     # The sensor path only reads the balance: the scheduled run steps it once per
     # closed day and applies the probe correction, so a day is never counted twice.
-    parcel_balance = await _stored_balance(
-        redis_state, tenant_id, effective_parcel, soil, root_depth_mm, depletion_p, now.date()
-    )
+    # A crop without a coefficient has no balance: what is stored was computed with another Kc.
+    parcel_balance = None
+    if kc.on is not None or kc.reason == UNREACHABLE:
+        parcel_balance = _with_kc_confidence(await _stored_balance(
+            redis_state, tenant_id, effective_parcel, soil, root_depth_mm, depletion_p, now.date()
+        ), kc)
     # The model index comes from the daily balance (daily weather-api inputs), not live ET0.
     model_fidelity = "parcel_weather" if parcel_balance else "unavailable"
 
@@ -1404,7 +1473,7 @@ async def _run_engines(
                 balance_mm=round(swb.sw_mm - swb.awc_mm, 2),
                 precip_mm=round(swb.inflow_mm, 2),
                 etc_mm=round(swb.etc_mm, 2),
-                kc=phenology.kc,
+                kc=assessment.kc,
                 deficit=swb.stress_level != "none",
             )
 
@@ -2498,7 +2567,7 @@ async def _assess_zone(
         crop_name=species,
         variety_name=variety_name,
         gdd_accumulated=gdd,
-        kc=phenology.kc if phenology else None,
+        kc=crop_ctx["kc_value"],
         season_start=crop_ctx["season_start"],
         meteo_fidelity=meteo.dominant_fidelity,
         zone_id=None if whole else zone.zone_id,
@@ -2704,6 +2773,9 @@ async def compute_assessment(
     except RuntimeError as exc:
         logger.warning("compute_assessment: no Redis for %s/%s, no daily balance: %s", tenant_id, parcel_short, exc)
         redis_state = None
+    kc = await _resolve_crop_kc(
+        species, season_start, gdd_data.get("daily") or {}, thresholds, phenology,
+        parcel_short, tenant_id, now.date())
     crop_ctx = {
         "species": species,
         "variety_name": variety_name,
@@ -2713,6 +2785,8 @@ async def compute_assessment(
         "thresholds": thresholds,
         "soil": soil,
         "root_depth_mm": root_depth_mm,
+        "kc": kc,
+        "kc_value": kc.on(now.date() - timedelta(days=1)) if kc.on else None,
         "now": now,
         # Rainfed or irrigated: every zone assessment carries it before its severity is computed.
         "irrigation_regime": await parcel_site.parcel_regime(parcel_short, tenant_id),
@@ -2757,7 +2831,7 @@ async def compute_assessment(
     if whole:
         parcel_balance = await _scheduled_balance(
             redis_state, tenant_id, parcel_short, soil, root_depth_mm, depletion_p,
-            phenology, now.date(), now_ts,
+            kc, now.date(), now_ts,
         )
     else:
         zone_balances = await _scheduled_zone_balances(
@@ -2808,7 +2882,9 @@ async def compute_assessment(
     if not whole:
         _apply_parcel_balance_to_zones(zone_results, rollup, phenology)
         for za in zone_results:
-            await _publish_assessment(za.to_zone_ngsi_ld(), tenant_id)
+            zone_entity = za.to_zone_ngsi_ld()
+            if await _publish_assessment(zone_entity, tenant_id):
+                await _clear_stale_water_stress(zone_entity, tenant_id, zone=True)
 
     # Irrigation need from the soil water balance (none in a stage that needs no water).
     rollup.crop_requirements = _crop_requirements(rollup)
@@ -2825,17 +2901,25 @@ async def compute_assessment(
 
 async def _scheduled_balance(
     redis_state, tenant_id: str, parcel_id: str, soil, root_depth_mm: float,
-    depletion_p: float, phenology, today: date, now_ts: float,
+    depletion_p: float, kc: CropKc, today: date, now_ts: float,
 ) -> SoilWaterBalanceResult | None:
-    """Step the stored balance to yesterday, then correct it with fresh open-field probes."""
+    """Step the stored balance to yesterday, then correct it with fresh open-field probes.
+
+    Without a coefficient the state is not stepped: it stays as it is when bioorch did not
+    answer, and there is no balance when the crop has none.
+    """
     if redis_state is None:
         return None
-    kc = phenology.kc if phenology else context_client._DEFAULT_PARAMS.kc
+    if kc.on is None:
+        if kc.reason != UNREACHABLE:
+            return None
+        return _with_kc_confidence(await _stored_balance(
+            redis_state, tenant_id, parcel_id, soil, root_depth_mm, depletion_p, today), kc)
     try:
         balance = await advance_daily_balance(
             redis_state, tenant_id, parcel_id,
             soil=soil, root_depth_mm=root_depth_mm, depletion_p=depletion_p,
-            kc=kc, today=today, fetch=_fetch_daily_water, fetch_irrigation=_fetch_irrigation,
+            kc_on=kc.on, today=today, fetch=_fetch_daily_water, fetch_irrigation=_fetch_irrigation,
         )
     except Exception as exc:  # noqa: BLE001 -- fail-safe: no balance rather than no assessment
         logger.warning("daily_balance: step failed for %s/%s, no balance: %s", tenant_id, parcel_id, exc)
@@ -2845,9 +2929,9 @@ async def _scheduled_balance(
     # The correction refers to the same root depth as the balance it corrects.
     root = balance.root_depth_mm
     corrected = await _correct_from_open_field(redis_state, tenant_id, parcel_id, soil, root, now_ts)
-    if corrected is None:
-        return balance
-    return _corrected_result(balance, corrected, soil, root, depletion_p)
+    if corrected is not None:
+        balance = _corrected_result(balance, corrected, soil, root, depletion_p)
+    return _with_kc_confidence(balance, kc)
 
 
 def _corrected_result(
@@ -2996,8 +3080,9 @@ async def _scheduled_zone_balances(
 
     if redis_state is None:
         return {}
-    phenology = crop_ctx["phenology"]
-    kc = phenology.kc if phenology else context_client._DEFAULT_PARAMS.kc
+    kc: CropKc = crop_ctx["kc"]
+    if kc.on is None and kc.reason != UNREACHABLE:
+        return {}
     parcel_soil = crop_ctx["soil"]
     today = crop_ctx["now"].date()
     out: dict[str, SoilWaterBalanceResult] = {}
@@ -3018,11 +3103,19 @@ async def _scheduled_zone_balances(
         fc, wp = _zone_soil_values(zi.soil) if soil_is_zone_specific else (None, None)
         zone_specific = bool(eto_daily) or soil_is_zone_specific
         soil = soil_with_overrides(parcel_soil, fc, wp)
+        if kc.on is None:
+            stored = await _stored_balance(
+                redis_state, tenant_id, parcel_short, soil, crop_ctx["root_depth_mm"], depletion_p, today,
+                zone_id=z.zone_id,
+            )
+            if stored is not None:
+                out[z.zone_id] = _with_kc_confidence(stored, kc)
+            continue
         try:
             balance = await advance_daily_balance(
                 redis_state, tenant_id, parcel_short,
                 soil=parcel_soil, root_depth_mm=crop_ctx["root_depth_mm"], depletion_p=depletion_p,
-                kc=kc, today=today, fetch=shared_daily, fetch_irrigation=shared_irrigation,
+                kc_on=kc.on, today=today, fetch=shared_daily, fetch_irrigation=shared_irrigation,
                 zone_id=z.zone_id, zone_version=z.zone_version,
                 eto_daily=eto_daily or None, fc=fc, wp=wp,
             )
@@ -3053,7 +3146,7 @@ async def _scheduled_zone_balances(
                 "iot_sensor" if corrected is not None
                 else "zone_specific" if zone_specific else "parcel_inherited"
             )
-        out[z.zone_id] = balance
+        out[z.zone_id] = _with_kc_confidence(balance, kc)
         try:
             state = await redis_state.get_balance_state(tenant_id, parcel_short, zone_id=z.zone_id)
         except StoreError as exc:
@@ -3295,7 +3388,7 @@ async def _fetch_gdd(
     ``gdd_method`` (only the cereal calendar's ``aquacrop_m3``) is sent as such,
     and the answer must echo it: a service that ignored it summed another GDD.
 
-    Returns ``{"gdd_total": float, "days_count": int}``.
+    Returns ``{"gdd_total": float, "days_count": int, "daily": {day: total so far}}``.
     """
     settings = get_settings()
     secret = _hmac_secret()
@@ -3356,7 +3449,30 @@ async def _fetch_gdd(
         logger.warning("_fetch_gdd: series covers %d of %d season days for parcel=%s — no season GDD",
                        counted, n_days, parcel_id)
         return None
-    return {"gdd_total": float(gdd), "days_count": int(counted)}
+    return {
+        "gdd_total": float(gdd), "days_count": int(counted),
+        "daily": _running_gdd(body.get("days"), base_temp, float(params["upper_cutoff"]), gdd_method),
+    }
+
+
+def _running_gdd(
+    days: list[dict] | None, base_temp: float, upper_cutoff: float, gdd_method: str | None
+) -> dict[date, float]:
+    """Degree days accumulated by the end of each day that has both temperatures."""
+    from app.services.zone_gdd import _daily_gdd
+
+    out: dict[date, float] = {}
+    total = 0.0
+    for row in sorted(days or [], key=lambda r: str(r.get("date"))):
+        value = _daily_gdd(
+            {"tMin": row.get("tmin_c"), "tMax": row.get("tmax_c")},
+            base_temp, upper_cutoff, gdd_method or "legacy",
+        )
+        if value is None:
+            continue
+        total += value
+        out[date.fromisoformat(str(row["date"])[:10])] = total
+    return out
 
 
 async def _fetch_daily_water(

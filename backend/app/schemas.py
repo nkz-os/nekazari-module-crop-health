@@ -18,6 +18,7 @@ from pydantic import (
     ValidationError, field_validator, model_validator,
 )
 
+from app.engines.root_zone import SoilHorizon
 from app.engines.water_stress_level import WaterStressIndicator
 
 logger = logging.getLogger(__name__)
@@ -348,6 +349,11 @@ class SoilProperties(BaseModel):
     # True only when BOTH field capacity and wilting point were read from the Soil
     # module as finite numbers (fc > wp); False when any value is a default.
     hydraulics_from_soil: bool = False
+    # The soil module's horizons with usable field capacity and wilting point; empty when
+    # the soil came from a single value. ``soil_for_root`` reads FC and WP from them.
+    horizons: tuple[SoilHorizon, ...] = ()
+    # False when the roots reach a depth the horizons do not describe.
+    root_zone_complete: bool = True
 
 
 @dataclass(frozen=True)

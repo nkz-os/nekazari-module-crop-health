@@ -25,6 +25,7 @@ import httpx
 from cachetools import TTLCache
 
 from app.config import get_settings
+from app.engines.root_zone import parse_horizons
 from app.services import eo_reader
 from nkz_platform_sdk.crop_timeline import fetch_crop_timeline
 from nkz_platform_sdk.orion import OrionClient
@@ -625,6 +626,7 @@ async def get_soil_properties(parcel_id: str, tenant_id: str = "") -> "SoilPrope
                         "hydraulics_from_soil": _hydraulics_from_soil(
                             h.get("fieldCapacity"), h.get("wiltingPoint")
                         ),
+                        "horizons": parse_horizons(horizons),
                     }
     except Exception:
         pass

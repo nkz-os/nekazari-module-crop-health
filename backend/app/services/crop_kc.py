@@ -27,6 +27,9 @@ class CropKc:
     on: Callable[[date], float] | None
     low: bool = False
     reason: str | None = None
+    # Days after sowing at which mid-season starts (full cover, full root); None if unknown.
+    full_day: float | None = None
+    perennial: bool = False
 
 
 def _line(points: Any) -> list[tuple[float, float]]:
@@ -64,13 +67,14 @@ def crop_kc(
     if not curve:
         return CropKc(None, reason=UNREACHABLE)
     if curve.get("perennial"):
-        return CropKc(lambda day: perennial_kc, low=True)
+        return CropKc(lambda day: perennial_kc, low=True, perennial=True)
     if not curve.get("available"):
         return CropKc(None, reason=curve.get("reason") or UNREACHABLE)
     if sowing is None:
         return CropKc(None, reason="sowing_unknown")
     try:
         days = _line(curve["days"]["points"])
+        full_day = days[2][0] if len(days) == 5 else None  # initial, development, mid, late
         before = float(curve["kcBeforeSowing"])
         thermal = curve.get("thermal")
         warm = _line(thermal["points"]) if thermal else None
@@ -84,6 +88,9 @@ def crop_kc(
         complete = all(sowing + timedelta(days=i) in gdd_by_day for i in range(season))
         if complete and _same_degree_days(thermal, table):
             return CropKc(
-                lambda day: before if day < sowing else _at(warm, gdd_by_day.get(day, 0.0)), low=low)
+                lambda day: before if day < sowing else _at(warm, gdd_by_day.get(day, 0.0)),
+                low=low, full_day=full_day)
         low = True
-    return CropKc(lambda day: before if day < sowing else _at(days, (day - sowing).days + 1), low=low)
+    return CropKc(
+        lambda day: before if day < sowing else _at(days, (day - sowing).days + 1),
+        low=low, full_day=full_day)

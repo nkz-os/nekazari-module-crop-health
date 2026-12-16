@@ -242,7 +242,7 @@ def _sensor_all(closed: list[dict], variables: tuple[str, ...]) -> bool:
     return True
 
 
-def _figures_from_days(days: list[dict], *, base_temp: float, upper_cutoff: float | None,
+def _figures_from_days(days: list[dict], *, base_temp: float | None, upper_cutoff: float | None,
                        today: date, week_start: date) -> list[dict]:
     """Rain, evapotranspiration and growing degree days over the 7 closed days of the week.
 
@@ -261,7 +261,9 @@ def _figures_from_days(days: list[dict], *, base_temp: float, upper_cutoff: floa
         if all(isinstance(v, (int, float)) for v in vals):
             metrics.append((key, round(sum(vals), 1), (field,)))
     temps = [(r.get("tmin_c"), r.get("tmax_c")) for r in recs]
-    if all(isinstance(a, (int, float)) and isinstance(b, (int, float)) for a, b in temps):
+    if base_temp is not None and all(
+        isinstance(a, (int, float)) and isinstance(b, (int, float)) for a, b in temps
+    ):
         cap = upper_cutoff if upper_cutoff is not None else _DEFAULT_UPPER_CUTOFF
         gdd = sum(max(0.0, (min(b, cap) + a) / 2.0 - base_temp) for a, b in temps)
         metrics.append(("gdd", round(gdd, 1), ("tmin_c", "tmax_c")))
@@ -271,8 +273,10 @@ def _figures_from_days(days: list[dict], *, base_temp: float, upper_cutoff: floa
     return [{"key": k, "value": v, "origin": origin} for k, v, _ in metrics]
 
 
-async def _base_temp(tenant_id: str, parcel_id: str) -> tuple[float, float | None]:
-    """Base temperature and Tmax cap of the parcel's crop, resolved as the assessment pipeline does."""
+async def _base_temp(tenant_id: str, parcel_id: str) -> tuple[float | None, float | None]:
+    """Base temperature and Tmax cap of the parcel's crop, as the assessment pipeline resolves them.
+
+    No base without a sourced stage table: the report then gives no degree days."""
     species = "generic"
     try:
         ctx = await context_client.get_crop_context(parcel_id=parcel_id, tenant_id=tenant_id)
@@ -283,7 +287,7 @@ async def _base_temp(tenant_id: str, parcel_id: str) -> tuple[float, float | Non
     except Exception as exc:  # noqa: BLE001 — same fail-safe as the pipeline: generic crop
         logger.warning("weekly_report: crop context failed parcel=%s: %s", parcel_id, exc)
     table = await context_client.get_phenology_stages(species)
-    return (table.base_temp if table else 10.0), (table.upper_cutoff if table else None)
+    return (table.base_temp if table else None), (table.upper_cutoff if table else None)
 
 
 async def _parcel_figures(tenant_id: str, week_start: date, parcel_id: str) -> list[dict] | None:
@@ -297,7 +301,7 @@ async def _parcel_figures(tenant_id: str, week_start: date, parcel_id: str) -> l
     start, end = week_start - timedelta(days=WEEK_DAYS), week_start - timedelta(days=1)
     params = {
         "start": start.isoformat(), "end": end.isoformat(), "fill": "open_meteo",
-        "base_temp": str(base_temp),
+        **({"base_temp": str(base_temp)} if base_temp is not None else {}),
         "upper_cutoff": str(upper_cutoff if upper_cutoff is not None else _DEFAULT_UPPER_CUTOFF),
     }
     headers = {"X-Tenant-ID": tenant_id,

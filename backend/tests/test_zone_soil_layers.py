@@ -5,6 +5,7 @@ import pytest
 
 from app.engines.root_zone import SoilHorizon
 from app.schemas import SoilProperties
+from app.services.crop_kc import CropKc
 from app.services import context_client, pipeline
 from app.services.zone_inputs import _soil_from_zone
 
@@ -108,6 +109,7 @@ async def test_the_zone_balance_steps_on_the_zones_own_layers(monkeypatch):
     zone_soil = {"fieldCapacity": 0.30, "wiltingPoint": 0.10, "horizons": layers}
     parcel = SoilProperties(field_capacity=0.27, wilting_point=0.12, horizons=(SoilHorizon(0, 100, 0.27, 0.12),))
     ctx = {"phenology": None, "soil": parcel, "root_depth_mm": 600.0, "now": datetime(2026, 12, 16, tzinfo=timezone.utc),
+           "kc": CropKc(lambda day: 0.85),
            "species": "OLVEU", "gdd": None, "gdd_by_day": {}, "season_start": None}
     other = SimpleNamespace(zone_id="z2", zone_version="v1", zone_rank=2, geometry={})
     inputs = {

@@ -72,19 +72,8 @@ _DEFAULT_PARAMS = PhenologyParams(
 )
 
 
-# Generic FAO-style maize-like fallback (GDD base 10°C). Used when BioOrch
-# has no stage table for the species. Honest, coarse default.
-_DEFAULT_STAGE_TABLE = StageTable(
-    stages={
-        "emergence": (0.0, 90.0),
-        "vegetative": (90.0, 520.0),
-        "flowering": (520.0, 1100.0),
-        "maturity": (1100.0, 1600.0),
-    },
-    base_temp=10.0,
-    upper_cutoff=30.0,
-    gdd_method="simple_avg_capped",
-)
+# BioOrch has no stages for the crop, or did not answer: no base temperature is assumed.
+_NO_STAGE_TABLE = StageTable()
 
 
 def _stage_bbch(stages: list[dict]) -> dict[str, tuple[int, int]]:
@@ -107,13 +96,13 @@ async def get_phenology_stages(
     lon: float | None = None,
     irrigation: str | None = None,
 ) -> StageTable:
-    """Full {stage: (gdd_min, gdd_max)} table from BioOrch; default on miss.
+    """Full {stage: (gdd_min, gdd_max)} table from BioOrch; empty on miss.
 
     Calls GET /api/graph/phenology-stages?species=... (Task 0), adding the
     parcel point (rounded) and ``irrigation`` (rainfed|irrigated) when known:
-    the cereal calendar is regional. Falls back to _DEFAULT_STAGE_TABLE when
+    the cereal calendar is regional. The table is empty (false) when
     bioorchestrator_url is not configured, the service is unreachable/errors,
-    or the response has no stages — never raises (fail-safe).
+    or the response has no stages — never raises. A failed read is not cached.
     """
     rlat = round(float(lat), _POINT_DECIMALS) if lat is not None and lon is not None else None
     rlon = round(float(lon), _POINT_DECIMALS) if lat is not None and lon is not None else None
@@ -124,8 +113,7 @@ async def get_phenology_stages(
         return cached
     settings = get_settings()
     if not settings.bioorchestrator_url:
-        _stages_cache[key] = _DEFAULT_STAGE_TABLE
-        return _DEFAULT_STAGE_TABLE
+        return _NO_STAGE_TABLE
     url = f"{settings.bioorchestrator_url}/api/graph/phenology-stages"
     params: dict[str, str] = {"species": species}
     if rlat is not None:
@@ -144,8 +132,8 @@ async def get_phenology_stages(
                     if s.get("gddMin") is not None and s.get("gddMax") is not None
                 }
                 if not table:
-                    _stages_cache[key] = _DEFAULT_STAGE_TABLE
-                    return _DEFAULT_STAGE_TABLE
+                    _stages_cache[key] = _NO_STAGE_TABLE
+                    return _NO_STAGE_TABLE
                 base_temp = None
                 for s in stages:
                     bt = s.get("baseTemp")
@@ -156,10 +144,10 @@ async def get_phenology_stages(
                 sources = body.get("sources")
                 result = StageTable(
                     stages=table,
-                    base_temp=base_temp if base_temp is not None else _DEFAULT_STAGE_TABLE.base_temp,
+                    base_temp=base_temp if base_temp is not None else _NO_STAGE_TABLE.base_temp,
                     upper_cutoff=float(cutoff) if isinstance(cutoff, (int, float)) and not isinstance(cutoff, bool)
-                    else _DEFAULT_STAGE_TABLE.upper_cutoff,
-                    gdd_method=body.get("gddMethod") or _DEFAULT_STAGE_TABLE.gdd_method,
+                    else _NO_STAGE_TABLE.upper_cutoff,
+                    gdd_method=body.get("gddMethod") or _NO_STAGE_TABLE.gdd_method,
                     stage_bbch={n: r for n, r in _stage_bbch(stages).items() if n in table},
                     model=_dict_or_none(body.get("model")),
                     calibration=_dict_or_none(body.get("calibration")),
@@ -169,10 +157,9 @@ async def get_phenology_stages(
                 )
                 _stages_cache[key] = result
                 return result
-    except Exception as exc:  # noqa: BLE001 — fail-safe to default
-        logger.warning("get_phenology_stages failed for %s — default table: %s", species, exc)
-    _stages_cache[key] = _DEFAULT_STAGE_TABLE
-    return _DEFAULT_STAGE_TABLE
+    except Exception as exc:  # noqa: BLE001 — an unreadable table is no table
+        logger.warning("get_phenology_stages failed for %s — no stage table: %s", species, exc)
+    return _NO_STAGE_TABLE
 
 
 def _parse_water_stress_reference(raw: Any, species: str) -> WaterStressReference | None:

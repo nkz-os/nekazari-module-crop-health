@@ -1134,3 +1134,7 @@ class StageTable(BaseModel):
     validation: dict | None = None
     sources: list[dict] | None = None
     origin: str | None = None
+
+    def __bool__(self) -> bool:
+        """False without stages: the crop has no sourced table, so no degree days and no stage."""
+        return bool(self.stages)

@@ -144,11 +144,12 @@ async def test_without_kc_nothing_is_stepped_nor_lost(monkeypatch, reason, kept)
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("entity,status,expected", [
-    ({"id": "z"}, None, pipeline._BALANCE_ATTRS),
-    ({"id": "z"}, 404, pipeline._BALANCE_ATTRS[:1]),   # it never had a balance: one request
-    ({"id": "z", "soilWaterMm": {}}, None, ()),
+    ({"id": "z", "phenologyStage": {}}, None, pipeline._BALANCE_ATTRS),
+    ({"id": "z"}, 404, (pipeline._BALANCE_ATTRS[0], pipeline._STAGE_ATTRS[0])),  # it never had them: one request each
+    ({"id": "z", "soilWaterMm": {}, "phenologyStage": {}}, None, ()),
+    ({"id": "z", "soilWaterMm": {}}, None, pipeline._STAGE_ATTRS),
 ])
-async def test_a_zone_only_drops_the_balance_group(monkeypatch, entity, status, expected):
+async def test_a_zone_only_drops_the_groups_it_has_lost(monkeypatch, entity, status, expected):
     deleted = []
 
     class Client:

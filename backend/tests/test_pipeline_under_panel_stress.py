@@ -395,6 +395,8 @@ CWSI_ATTRS = ("cwsiValue", "vpdKpa", "cwsiDataFidelity", "cwsiTempSource")
 IRRIGATION_ATTRS = ("irrigationMm", "irrigationRegime")
 # The whole group goes when a run has no balance.
 BALANCE_ATTRS = pipeline._BALANCE_ATTRS
+# The crop of these tests has no stage table.
+STAGE_ATTRS = pipeline._STAGE_ATTRS
 # A write that names no worst zone deletes the one an earlier zonal write of the day left.
 ZONE_ROLLUP_ATTRS = ("nkz:worstZoneId", "nkz:worstZoneRank", "nkz:zoneSpread")
 # No reference sources and no compaction factors: left out (the broker refuses an
@@ -410,7 +412,7 @@ async def test_unavailable_after_iot_clears_stale_attributes(monkeypatch):
     # everything present, nothing stale except the optional RDI note, phase basis,
     # baseline id and the CWSI attributes (no stage flag and no CWSI here)
     assert [d[1] for d in published["deletes"]] == [
-        "waterStressPhaseNote", *EMPTY_LIST_ATTRS[:1], "waterStressPhaseBasis", "cwsiBaselineId", *CWSI_ATTRS, *IRRIGATION_ATTRS, *EMPTY_LIST_ATTRS[1:], *ZONE_ROLLUP_ATTRS, *BALANCE_ATTRS]
+        "waterStressPhaseNote", *EMPTY_LIST_ATTRS[:1], "waterStressPhaseBasis", "cwsiBaselineId", *CWSI_ATTRS, *IRRIGATION_ATTRS, *EMPTY_LIST_ATTRS[1:], *ZONE_ROLLUP_ATTRS, *BALANCE_ATTRS, *STAGE_ATTRS]
     # later same-day trigger: nothing computable
     published2, _ = _setup(monkeypatch, wm={}, regional={})
     await _trigger(FakeRedis())
@@ -421,7 +423,7 @@ async def test_unavailable_after_iot_clears_stale_attributes(monkeypatch):
         "waterStressIndex", "waterStressObservedAt", "shadeFraction", "shadeObservedAt",
         "underPanelWaterStressIndex", "underPanelWaterStressFidelity",
         "underPanelWaterStressObservedAt", "waterStressPhaseNote", *EMPTY_LIST_ATTRS[:1],
-        "waterStressPhaseBasis", "cwsiBaselineId", *CWSI_ATTRS, *IRRIGATION_ATTRS, *EMPTY_LIST_ATTRS[1:], *ZONE_ROLLUP_ATTRS, *BALANCE_ATTRS,
+        "waterStressPhaseBasis", "cwsiBaselineId", *CWSI_ATTRS, *IRRIGATION_ATTRS, *EMPTY_LIST_ATTRS[1:], *ZONE_ROLLUP_ATTRS, *BALANCE_ATTRS, *STAGE_ATTRS,
     }
 
 
@@ -433,7 +435,7 @@ async def test_only_omitted_attrs_are_deleted(monkeypatch):
         "shadeFraction", "shadeObservedAt",
         "underPanelWaterStressIndex", "underPanelWaterStressFidelity",
         "underPanelWaterStressObservedAt", "waterStressPhaseNote", *EMPTY_LIST_ATTRS[:1],
-        "waterStressPhaseBasis", "cwsiBaselineId", *CWSI_ATTRS, *IRRIGATION_ATTRS, *EMPTY_LIST_ATTRS[1:], *ZONE_ROLLUP_ATTRS,
+        "waterStressPhaseBasis", "cwsiBaselineId", *CWSI_ATTRS, *IRRIGATION_ATTRS, *EMPTY_LIST_ATTRS[1:], *ZONE_ROLLUP_ATTRS, *STAGE_ATTRS,
     ]
 
 
@@ -443,8 +445,8 @@ async def test_delete_404_is_success(monkeypatch):
     published["delete_behaviour"]["status"] = 404
     out = await _trigger(FakeRedis())
     assert out is not None
-    # Does not stop after the first 404; the balance group does: it was never there.
-    assert len(published["deletes"]) == 22
+    # Does not stop after the first 404; the balance and stage groups do: they were never there.
+    assert len(published["deletes"]) == 23
 
 
 @pytest.mark.asyncio
@@ -467,7 +469,7 @@ async def test_zonal_rollup_clears_stale_attributes(monkeypatch):
     await _trigger(FakeRedis())
     parcel = [e for e in published["entities"] if e["type"] == "CropHealthAssessment"][0]
     assert {d[0] for d in published["deletes"]} == {parcel["id"]}
-    assert len(published["deletes"]) == 21 + len(BALANCE_ATTRS)  # zones without a rank name no worst zone
+    assert len(published["deletes"]) == 21 + len(BALANCE_ATTRS) + len(STAGE_ATTRS)  # zones without a rank name no worst zone
 
 
 @pytest.mark.asyncio

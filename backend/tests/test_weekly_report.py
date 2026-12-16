@@ -7,6 +7,7 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 
 from app.main import app
+from app.schemas import StageTable
 from app.services import weekly_report
 
 T = "acme"
@@ -323,7 +324,7 @@ async def test_parcel_figures_signed_call_and_failure_is_none():
         return None
 
     async def table(species):
-        return context_client._DEFAULT_STAGE_TABLE
+        return StageTable(stages={"emergence": (0.0, 90.0)})
 
     with respx.mock(assert_all_called=False) as mock, \
             patch.object(weekly_report, "_hmac_secret", lambda: "k"), \

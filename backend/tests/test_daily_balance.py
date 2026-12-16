@@ -112,7 +112,7 @@ async def test_rebuild_steps_90_days_when_no_state():
     res = await advance(redis, fetch)
     assert fetch.calls == [(date(2026, 7, 26), date(2026, 10, 23))]
     assert redis.saved[-1][0] == "2026-10-23"
-    assert res is not None and res.soil_moisture_confidence != "low"
+    assert res is not None and res.soil_moisture_confidence == "low"  # half was assumed, and no rain filled it
     assert redis.locked == [(f"swd-lock:{TENANT}:{PARCEL}", 120)]
     assert redis.unlocked == [f"swd-lock:{TENANT}:{PARCEL}"]
 

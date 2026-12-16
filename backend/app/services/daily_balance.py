@@ -50,7 +50,7 @@ class Stores:
     root_depth_mm: float
     # The water below the roots is an assumption until rain has filled it once.
     sub_assumed: bool
-    # Part of that assumed water is in the root zone; cleared when rain fills it.
+    # Assumed water is in the root zone: at a cold start, or when the roots reach it. Cleared when rain fills it.
     sw_assumed: bool = False
 
 
@@ -268,7 +268,7 @@ def _step_stores(
     awc, sub_awc = _root_awc(soil, root_depth_mm), _sub_awc(soil, root_depth_mm)
     if before is None:
         # The engine starts at half of the available water; the subsoil does too.
-        sw, sub, sub_assumed, sw_assumed = None, 0.5 * sub_awc, sub_awc > 0, False
+        sw, sub, sub_assumed, sw_assumed = None, 0.5 * sub_awc, sub_awc > 0, True
     else:
         sw, sub = move_root(
             before.sw_mm, before.sub_sw_mm,

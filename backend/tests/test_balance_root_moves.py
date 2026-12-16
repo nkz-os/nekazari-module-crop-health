@@ -112,14 +112,15 @@ async def test_layers_are_read_at_the_root_of_each_day():
 
 
 @pytest.mark.asyncio
-async def test_confidence_is_low_only_while_assumed_subsoil_water_is_in_the_roots():
+async def test_confidence_is_low_while_assumed_water_is_in_the_roots():
     cold = Store()
     grown = await advance(cold, weather(et0=1.0), lambda d: 300.0 + (d - date(2026, 11, 1)).days)
     assert grown.soil_moisture_confidence == "low"
     still = await advance(Store(), weather(et0=1.0), lambda d: 300.0)
-    assert still.soil_moisture_confidence == "medium"
-    wet = await advance(Store(), weather(rain=20.0), lambda d: 300.0 + (d - date(2026, 11, 1)).days)
-    assert wet.soil_moisture_confidence == "medium"
+    assert still.soil_moisture_confidence == "low"
+    for root_on in (lambda d: 300.0, lambda d: 300.0 + (d - date(2026, 11, 1)).days):
+        wet = await advance(Store(), weather(rain=20.0), root_on)
+        assert wet.soil_moisture_confidence == "medium"
 
 
 def test_rebuild_starts_at_sowing_and_at_least_ninety_days_back():

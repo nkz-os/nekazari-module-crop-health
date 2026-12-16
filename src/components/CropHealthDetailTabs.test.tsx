@@ -117,6 +117,7 @@ describe('CropHealthDetailTabs crop coefficient', () => {
   });
   it('says why there is no water balance, only when the backend gives the reason', () => {
     expect(render({ soilWaterReason: 'no_crop_coefficient' })).toContain('detail.noBalance.no_crop_coefficient');
+    expect(render({ soilWaterReason: 'coefficient_unavailable' })).toContain('detail.noBalance.coefficient_unavailable');
     expect(render({})).not.toContain('detail.noBalance');
   });
 });

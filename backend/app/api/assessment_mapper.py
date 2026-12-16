@@ -285,11 +285,6 @@ def map_entity_to_assessment(entity: dict[str, Any]) -> dict[str, Any]:
         "soilWaterRatio": sw_ratio,
         "soilWaterBalance": soil_water_balance,
         "kc": kc,
-        # Written with the balance: an assessed crop without either has no coefficient curve.
-        "soilWaterReason": (
-            "no_crop_coefficient"
-            if sw_mm is None and kc is None and prop_value(entity, "cropSpecies") else None
-        ),
         "waterloggingRiskLevel": wl_level,
         "waterloggingSaturationHours": prop_value(entity, "waterloggingSaturationHours"),
         "waterloggingRisk": waterlogging_risk,

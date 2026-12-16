@@ -23,6 +23,7 @@ from app.api.assessment_mapper import (
     prop_value,
 )
 from app.config import get_settings
+from app.services import context_client
 from app.services import eo_reader, vegetation_monitoring, worklist
 from app.services.parcel_link import PARCEL_PREFIX
 from app.services.zonation import is_whole_parcel, mark_sensor_nearby, resolve_zones
@@ -458,6 +459,25 @@ async def _latest_worklist(request: Request, tenant_id: str, parcel_id: str,
         return {}
 
 
+async def _no_balance_reason(entity: dict, assessment: dict) -> str | None:
+    """Why an assessed crop has neither balance nor Kc, asked to the curve itself.
+
+    A curve that cannot be read, or that can be read now, says nothing against the crop: the
+    coefficient was unavailable when the parcel was assessed.
+    """
+    species = assessment.get("cropSpecies")
+    if not species or assessment.get("kc") is not None or assessment.get("soilWaterMm") is not None:
+        return None
+    try:
+        sowing = date.fromisoformat(str(prop_value(entity, "seasonStart") or "")[:10])
+    except ValueError:
+        sowing = None
+    curve = await context_client.get_kc_curve(species, sowing)
+    if not curve or curve.get("available") or curve.get("perennial"):
+        return "coefficient_unavailable"
+    return "sowing_unknown" if curve.get("reason") == "sowing_unknown" else "no_crop_coefficient"
+
+
 @router.get("/assessments/latest")
 async def latest_assessments(
     request: Request,
@@ -472,6 +492,7 @@ async def latest_assessments(
         if entities:
             latest = max(entities, key=lambda e: prop_value(e, "assessedAt", ""))
             assessments = [map_entity_to_assessment(latest)]
+            assessments[0]["soilWaterReason"] = await _no_balance_reason(latest, assessments[0])
             extra = await _latest_worklist(request, tenant_id, parcelId, latest, assessments[0])
         else:
             assessments = []

@@ -71,6 +71,8 @@ async def _sensor_run(monkeypatch, table, gdd):
 async def test_neither_degree_days_nor_stage_are_published_and_the_old_ones_go(monkeypatch):
     entity, deleted, asked, event_stage = await _sensor_run(monkeypatch, StageTable(), {"gdd_total": 50.0, "daily": {}})
     assert not asked and event_stage is None
+    assert entity["seasonStart"]["value"] == "2026-06-01"
+    assert entity["soilWaterConfidence"]["value"] == "low"
     assert not set(pipeline._STAGE_ATTRS) & set(entity)
     assert set(pipeline._STAGE_ATTRS) <= deleted
 
@@ -99,7 +101,7 @@ async def test_the_scheduled_run_neither_asks_nor_publishes_them_and_the_root_fo
         raise AssertionError("no degree days without a sourced base temperature")
 
     async def kc(*a, **k):
-        return CropKc(lambda day: 0.4, full_day=100.0)
+        return CropKc(lambda day: 0.4, full_day=100.0)  # a medium confidence curve
 
     monkeypatch.setattr(context_client, "read_current_crop", crop)
     monkeypatch.setattr(context_client, "get_phenology_stages", stages)
@@ -107,6 +109,7 @@ async def test_the_scheduled_run_neither_asks_nor_publishes_them_and_the_root_fo
     monkeypatch.setattr(pipeline, "_resolve_crop_kc", kc)
     await pipeline.compute_assessment(URN, TENANT)
     assert not set(pipeline._STAGE_ATTRS) & set(_rollup_entity(published))
+    assert _rollup_entity(published)["soilWaterConfidence"]["value"] == "low"
     assert redis.state["root_depth_mm"] == pytest.approx(150.0 + 650.0 / 2)
 
 
@@ -129,3 +132,9 @@ async def test_the_weekly_report_gives_no_degree_days(monkeypatch):
     assert keys == {"rain_mm", "et0_mm"}
     assert "gdd" in {m["key"] for m in weekly_report._figures_from_days(
         days, base_temp=4.0, upper_cutoff=26.0, today=week, week_start=week)}
+
+
+def test_a_root_by_date_is_low_confidence():
+    kc = CropKc(lambda d: 0.4, full_day=100.0)
+    assert pipeline._low_without_degree_days(kc, None).low
+    assert not pipeline._low_without_degree_days(kc, 0.0).low

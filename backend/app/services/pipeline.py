@@ -984,6 +984,11 @@ async def _resolve_crop_kc(
     return res
 
 
+def _low_without_degree_days(kc: CropKc, gdd: float | None) -> CropKc:
+    """Without the season's degree days the root grows by date: an estimate, so low confidence."""
+    return kc if gdd is not None or kc.on is None else dataclasses.replace(kc, low=True)
+
+
 def _cycle_day(raw) -> date | None:
     if isinstance(raw, date):
         return raw
@@ -1207,8 +1212,8 @@ async def trigger(
     et0_fidelity = meteo.fidelity.get("et0_mm", "unavailable")
 
     now = datetime.fromtimestamp(now_ts, tz=timezone.utc)
-    kc = await _resolve_crop_kc(
-        species, season_start, gdd_by_day, stage_table, phenology, effective_parcel, tenant_id, now.date())
+    kc = _low_without_degree_days(await _resolve_crop_kc(
+        species, season_start, gdd_by_day, stage_table, phenology, effective_parcel, tenant_id, now.date()), gdd)
     kc_value = kc.on(now.date() - timedelta(days=1)) if kc.on else None
 
     def _mk_assessment(zone: Zone | None) -> CropHealthAssessment:
@@ -1220,6 +1225,7 @@ async def trigger(
             crop_species=species if species != "generic" else None,
             crop_name=species,
             variety_name=variety_name,
+            season_start=season_start,
             phenology_stage=phenology.stage if phenology and stage_table else None,
             gdd_accumulated=gdd,
             kc=kc_value,
@@ -2814,9 +2820,9 @@ async def compute_assessment(
     # Soil + root depth for the water-balance engine (parcel-level).
     from app.services.context_client import get_soil_properties
     soil = await get_soil_properties(parcel_id=parcel_short, tenant_id=tenant_id)
-    kc = await _resolve_crop_kc(
+    kc = _low_without_degree_days(await _resolve_crop_kc(
         species, season_start, gdd_data.get("daily") or {}, thresholds, phenology,
-        parcel_short, tenant_id, now.date())
+        parcel_short, tenant_id, now.date()), gdd)
     root_depth_mm = _resolve_root_depth(
         species, gdd, None, kc, _cycle_day(season_start), now.date() - timedelta(days=1))
     soil = soil_for_root(soil, root_depth_mm)

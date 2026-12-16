@@ -74,6 +74,7 @@ _DEFAULT_PARAMS = PhenologyParams(
 
 # BioOrch has no stages for the crop, or did not answer: no base temperature is assumed.
 _NO_STAGE_TABLE = StageTable()
+_UNREAD_STAGE_TABLE = StageTable(unread=True)
 
 
 def _stage_bbch(stages: list[dict]) -> dict[str, tuple[int, int]]:
@@ -102,7 +103,8 @@ async def get_phenology_stages(
     parcel point (rounded) and ``irrigation`` (rainfed|irrigated) when known:
     the cereal calendar is regional. The table is empty (false) when
     bioorchestrator_url is not configured, the service is unreachable/errors,
-    or the response has no stages — never raises. A failed read is not cached.
+    or the response has no stages — never raises. A failed read is marked
+    ``unread`` and not cached.
     """
     rlat = round(float(lat), _POINT_DECIMALS) if lat is not None and lon is not None else None
     rlon = round(float(lon), _POINT_DECIMALS) if lat is not None and lon is not None else None
@@ -123,6 +125,8 @@ async def get_phenology_stages(
     try:
         async with httpx.AsyncClient(timeout=10.0) as client:
             resp = await client.get(url, params=params)
+            if resp.status_code == 404:
+                return _NO_STAGE_TABLE
             if resp.status_code == 200:
                 body = resp.json()
                 stages = body.get("stages") or []
@@ -159,7 +163,7 @@ async def get_phenology_stages(
                 return result
     except Exception as exc:  # noqa: BLE001 — an unreadable table is no table
         logger.warning("get_phenology_stages failed for %s — no stage table: %s", species, exc)
-    return _NO_STAGE_TABLE
+    return _UNREAD_STAGE_TABLE
 
 
 def _parse_water_stress_reference(raw: Any, species: str) -> WaterStressReference | None:

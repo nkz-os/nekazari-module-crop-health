@@ -236,3 +236,31 @@ async def test_zone_gdd_clamped_at_zero(monkeypatch):
              Zone("zB", _S1, urn="urn:ngsi-ld:AgriManagementZone:t:p1:zB", area_ha=1.0)]
     seen = await _run_gdd(monkeypatch, zones, {"zA": _day_rows(10, 8, 22), "zB": _day_rows(10, 9, 23)})
     assert seen["zA"].gdd_accumulated == 0.0
+
+
+@pytest.mark.asyncio
+async def test_scheduled_zonal_publish_says_the_stage_table_was_not_read(monkeypatch):
+    from app.schemas import StageTable
+
+    _patch_crop_level(monkeypatch)
+    cleared = []
+
+    async def unread(*a, **k):
+        return StageTable(unread=True)
+
+    async def pub(entity, tid):
+        return True
+
+    async def zones(pid, tid, geom):
+        return [Zone("z0", _Z0, urn="urn:ngsi-ld:AgriManagementZone:t:p1:z0"),
+                Zone("z1", _Z1, urn="urn:ngsi-ld:AgriManagementZone:t:p1:z1")]
+
+    async def clear(entity, tenant_id, *, zone=False, stage_table=None):
+        cleared.append((zone, stage_table.unread))
+
+    monkeypatch.setattr(pipeline.context_client, "get_phenology_stages", unread)
+    monkeypatch.setattr(pipeline, "_publish_assessment", pub)
+    monkeypatch.setattr(pipeline, "resolve_zones", zones)
+    monkeypatch.setattr(pipeline, "_clear_stale_water_stress", clear)
+    await pipeline.compute_assessment("urn:ngsi-ld:AgriParcel:t:p1", "t")
+    assert cleared == [(True, True), (True, True), (False, True)]

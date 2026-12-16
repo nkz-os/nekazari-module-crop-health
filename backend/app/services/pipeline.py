@@ -687,16 +687,20 @@ _AIR_TEMP_RANGE_C = (-50.0, 60.0)
 _RH_RANGE_PCT = (0.0, 100.0)
 
 
-async def _clear_stale_water_stress(entity: dict, tenant_id: str, *, zone: bool = False) -> None:
+async def _clear_stale_water_stress(
+    entity: dict, tenant_id: str, *, zone: bool = False, stage_table=None,
+) -> None:
     """Delete the optional attributes the payload omitted (best-effort).
 
     Orion merges on upsert, so an omitted attribute would keep its earlier value
     next to a newer fidelity. 404 (already absent) is success; any other failure
     is logged and never fails the publish. A ``zone`` entity only carries the balance and stage groups.
+    An unread ``stage_table`` says nothing about the crop: the day's earlier stage stays.
     """
     optional = () if zone else _WATER_STRESS_OPTIONAL_ATTRS
     missing = [a for a in optional if a not in entity]
-    absent = [group for group in (_BALANCE_ATTRS, _STAGE_ATTRS) if group[0] not in entity]
+    groups = (_BALANCE_ATTRS,) if getattr(stage_table, "unread", False) else (_BALANCE_ATTRS, _STAGE_ATTRS)
+    absent = [group for group in groups if group[0] not in entity]
     if not (missing or absent) or not tenant_id:
         return
     try:
@@ -1169,7 +1173,7 @@ async def trigger(
         stage_table = await parcel_site.get_parcel_stage_table(species, effective_parcel, tenant_id)
     except Exception as exc:
         logger.warning("pipeline: get_phenology_stages failed for %s — empty table: %s", species, exc)
-        stage_table = {}
+        stage_table = StageTable(unread=True)
 
     # GDD with resolved season start (field-op reality > AgriCrop plan > default)
     gdd = None
@@ -1400,7 +1404,7 @@ async def trigger(
         await _publish_assessment(a.to_zone_ngsi_ld(), tenant_id)
     rollup_entity = rollup.to_ngsi_ld()
     if await _publish_assessment(rollup_entity, tenant_id):
-        await _clear_stale_water_stress(rollup_entity, tenant_id)
+        await _clear_stale_water_stress(rollup_entity, tenant_id, stage_table=stage_table)
     # Preserve the sensor-path derived events + parent aggregation on the rollup.
     await _emit_assessment_side_effects(
         rollup, tenant_id, now, rollup.phenology_stage
@@ -1469,7 +1473,7 @@ async def _run_engines(
     # When GDD and the full ordered stage table are available, the current
     # stage is derived from GDD — deterministic regardless of which path
     # (sensor webhook vs scheduled compute) writes the daily-keyed entity.
-    stage_table = stage_table or {}
+    stage_table = {} if stage_table is None else stage_table
     # Only a GDD-derived stage may select a CWSI baseline; without GDD it stays None.
     gdd_stage: str | None = None
     if gdd is not None and stage_table:
@@ -1973,7 +1977,7 @@ async def _run_engines(
     if publish:
         published = await publish_assessment(assessment, tenant_id)
         if published and parcel_stress:
-            await _clear_stale_water_stress(assessment.to_ngsi_ld(), tenant_id)
+            await _clear_stale_water_stress(assessment.to_ngsi_ld(), tenant_id, stage_table=stage_table)
         if published:
             logger.info(
                 "Assessment published: parcel=%s severity=%s action=%s",
@@ -2950,7 +2954,8 @@ async def compute_assessment(
         for za in zone_results:
             zone_entity = za.to_zone_ngsi_ld()
             if await _publish_assessment(zone_entity, tenant_id):
-                await _clear_stale_water_stress(zone_entity, tenant_id, zone=True)
+                await _clear_stale_water_stress(
+                    zone_entity, tenant_id, zone=True, stage_table=crop_ctx["thresholds"])
 
     # Irrigation need from the soil water balance (none in a stage that needs no water).
     rollup.crop_requirements = _crop_requirements(rollup)
@@ -2961,7 +2966,7 @@ async def compute_assessment(
 
     rollup_entity = rollup.to_ngsi_ld()
     if await _publish_assessment(rollup_entity, tenant_id):
-        await _clear_stale_water_stress(rollup_entity, tenant_id)
+        await _clear_stale_water_stress(rollup_entity, tenant_id, stage_table=crop_ctx["thresholds"])
     return rollup
 
 
@@ -3456,6 +3461,10 @@ _SEASON_MIN_COVERAGE = 0.9
 _DEFAULT_UPPER_CUTOFF = 30.0
 # weather-api fills missing days from Open-Meteo with a 25 s budget.
 _DAILY_TIMEOUT_S = 40.0
+# httpx and the SDK limit each phase, not the request. Both inputs of the balance are read under its
+# lock, so together they stay well below BALANCE_LOCK_TTL_S.
+_DAILY_DEADLINE_S = 60.0
+_IRRIGATION_DEADLINE_S = 30.0
 
 
 def _utc_today() -> date:
@@ -3598,7 +3607,7 @@ async def _fetch_daily_water(
     }
     short = parcel_id.split(":")[-1]
     try:
-        async with httpx.AsyncClient(timeout=_DAILY_TIMEOUT_S) as client:
+        async with asyncio.timeout(_DAILY_DEADLINE_S), httpx.AsyncClient(timeout=_DAILY_TIMEOUT_S) as client:
             resp = await client.get(
                 f"{settings.weather_daily_url}/api/weather/parcel/{short}/daily",
                 params=params,
@@ -3670,17 +3679,18 @@ async def _fetch_irrigation(
     )
     ops: list[dict] = []
     try:
-        offset = 0
-        while True:
-            page = await client.query_entities(
-                type="AgriParcelOperation", q=q, limit=_IRRIGATION_PAGE,
-                offset=offset, options="keyValues",
-            )
-            page = page or []
-            ops.extend(o for o in page if isinstance(o, dict))
-            if len(page) < _IRRIGATION_PAGE:
-                break
-            offset += _IRRIGATION_PAGE
+        async with asyncio.timeout(_IRRIGATION_DEADLINE_S):
+            offset = 0
+            while True:
+                page = await client.query_entities(
+                    type="AgriParcelOperation", q=q, limit=_IRRIGATION_PAGE,
+                    offset=offset, options="keyValues",
+                )
+                page = page or []
+                ops.extend(o for o in page if isinstance(o, dict))
+                if len(page) < _IRRIGATION_PAGE:
+                    break
+                offset += _IRRIGATION_PAGE
     except Exception as exc:  # noqa: BLE001 — the balance keeps its previous state on any failure
         logger.warning("_fetch_irrigation: failed for tenant %s parcel=%s — no irrigation data: %s",
                        tenant_id, parcel_id, exc)

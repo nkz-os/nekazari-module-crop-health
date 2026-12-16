@@ -138,3 +138,34 @@ def test_a_root_by_date_is_low_confidence():
     kc = CropKc(lambda d: 0.4, full_day=100.0)
     assert pipeline._low_without_degree_days(kc, None).low
     assert not pipeline._low_without_degree_days(kc, 0.0).low
+
+
+@pytest.mark.asyncio
+async def test_an_unreadable_table_keeps_what_the_day_had(monkeypatch):
+    entity, deleted, asked, event_stage = await _sensor_run(
+        monkeypatch, StageTable(unread=True), {"gdd_total": 50.0, "daily": {}})
+    assert not asked and event_stage is None
+    assert not set(pipeline._STAGE_ATTRS) & (set(entity) | deleted)
+    assert "seasonStart" in entity
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("zone", [False, True])
+@pytest.mark.parametrize("unread", [False, True])
+async def test_only_a_read_table_clears_the_stage(monkeypatch, zone, unread):
+    deleted = []
+
+    class Orion:
+        def __init__(self, *a, **k):
+            pass
+
+        async def delete_entity_attr(self, entity_id, attr):
+            deleted.append(attr)
+
+        async def close(self):
+            pass
+
+    monkeypatch.setattr("nkz_platform_sdk.orion.OrionClient", Orion)
+    await pipeline._clear_stale_water_stress({"id": "x"}, "t", zone=zone, stage_table=StageTable(unread=unread))
+    assert bool(set(pipeline._STAGE_ATTRS) & set(deleted)) is not unread
+    assert set(pipeline._BALANCE_ATTRS) <= set(deleted)

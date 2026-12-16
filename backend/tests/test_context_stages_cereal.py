@@ -124,3 +124,19 @@ def test_progress_and_timeline_with_zero_width_final_stage():
     assert last["projectedDate"] is None and last["projectedEnd"] is None
     early = project_stage_timeline(100.0, _table(), 8.0, __import__("datetime").date(2027, 1, 1))
     assert early[-1]["projectedDate"] is not None and not early[-1]["current"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status,unread", [(200, False), (404, False), (503, True), (None, True)])
+async def test_an_unread_table_is_told_from_no_table(monkeypatch, status, unread):
+    calls = []
+    client = _client(calls, {"species": "Vicia sativa", "stages": []})
+    monkeypatch.setattr(context_client.httpx, "AsyncClient", client)
+    if status is None:
+        monkeypatch.setattr(_Resp, "json", lambda self: 1 / 0)
+    else:
+        monkeypatch.setattr(_Resp, "status_code", status)
+    table = await context_client.get_phenology_stages("Vicia sativa")
+    assert not table and table.unread is unread
+    await context_client.get_phenology_stages("Vicia sativa")
+    assert len(calls) == (1 if status == 200 else 2)

@@ -1123,6 +1123,7 @@ class StageTable(BaseModel):
     stage_bbch: {stage_name: (bbch_from, bbch_to)} when the source declares it.
     model / calibration / validation / sources / origin: provenance of the
         table, present only for the cereal calendar (None otherwise).
+    unread: the table could not be read; the crop may have one.
     """
     stages: dict[str, tuple[float, float]] = Field(default_factory=dict)
     base_temp: float = 10.0
@@ -1134,6 +1135,7 @@ class StageTable(BaseModel):
     validation: dict | None = None
     sources: list[dict] | None = None
     origin: str | None = None
+    unread: bool = False
 
     def __bool__(self) -> bool:
         """False without stages: the crop has no sourced table, so no degree days and no stage."""

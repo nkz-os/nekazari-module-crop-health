@@ -5,6 +5,7 @@ import pytest
 
 from app.schemas import SoilProperties
 from app.services import pipeline
+from app.services.crop_kc import CropKc
 from app.services.daily_balance import advance_daily_balance
 from app.services.redis_state import ParcelReading, RedisState
 from app.services.zone_inputs import ZoneInputs
@@ -86,7 +87,8 @@ def _zones_and_inputs(eto_a=2.0, eto_b=4.0, version_a="aaaaaaaa", devices_a=(), 
 
 
 def _crop_ctx():
-    return {"phenology": None, "soil": SOIL, "root_depth_mm": ROOT, "now": NOW_DT}
+    return {"phenology": None, "soil": SOIL, "root_depth_mm": ROOT, "now": NOW_DT,
+            "kc": CropKc(lambda day: 0.85)}
 
 
 async def _run(redis, zones, inputs):
@@ -150,7 +152,7 @@ async def test_zone_version_change_restarts_from_parcel_state(caplog):
 
     with caplog.at_level("INFO"):
         res = await advance_daily_balance(
-            redis, TENANT, PARCEL, soil=SOIL, root_depth_mm=ROOT, depletion_p=0.5, kc=1.0,
+            redis, TENANT, PARCEL, soil=SOIL, root_depth_mm=ROOT, depletion_p=0.5, kc_on=lambda day: 1.0,
             today=TODAY, fetch=fetch, zone_id="zA", zone_version="bbbbbbbb",
         )
     assert fetch.start == date(2026, 10, 23)  # replay starts the day after the parcel state
@@ -167,7 +169,7 @@ async def test_same_zone_version_keeps_own_state():
         TENANT, PARCEL, "2026-10-23", 10.0, zone_id="zA", zone_version="aaaaaaaa", root_depth_mm=ROOT
     )
     res = await advance_daily_balance(
-        redis, TENANT, PARCEL, soil=SOIL, root_depth_mm=ROOT, depletion_p=0.5, kc=1.0,
+        redis, TENANT, PARCEL, soil=SOIL, root_depth_mm=ROOT, depletion_p=0.5, kc_on=lambda day: 1.0,
         today=TODAY, fetch=_fetch, zone_id="zA", zone_version="aaaaaaaa",
     )
     assert res.sw_mm == pytest.approx(10.0, abs=0.01)  # state already at yesterday: nothing to step
@@ -222,7 +224,7 @@ async def test_zone_version_change_without_parcel_state_starts_fresh(caplog):
 
     with caplog.at_level("INFO"):
         await advance_daily_balance(
-            redis, TENANT, PARCEL, soil=SOIL, root_depth_mm=ROOT, depletion_p=0.5, kc=1.0,
+            redis, TENANT, PARCEL, soil=SOIL, root_depth_mm=ROOT, depletion_p=0.5, kc_on=lambda day: 1.0,
             today=TODAY, fetch=fetch, zone_id="zA", zone_version="bbbbbbbb",
         )
     assert fetch.start == date(2026, 9, 24)  # spin-up, as a zone with no state
@@ -236,7 +238,7 @@ async def test_zone_et0_overrides_parcel_et0_on_shared_days():
         await redis.set_balance_state(TENANT, PARCEL, "2026-10-20", 60.0, zone_id="zA",
                                       zone_version="aaaaaaaa", root_depth_mm=ROOT)
         return await advance_daily_balance(
-            redis, TENANT, PARCEL, soil=SOIL, root_depth_mm=ROOT, depletion_p=0.5, kc=1.0,
+            redis, TENANT, PARCEL, soil=SOIL, root_depth_mm=ROOT, depletion_p=0.5, kc_on=lambda day: 1.0,
             today=TODAY, fetch=_fetch, zone_id="zA", zone_version="aaaaaaaa", eto_daily=eto_daily,
         )
 

@@ -153,7 +153,10 @@ export interface AssessmentData {
     advisory?: string;
   };
   soilSensors?: { ph?: number; ec?: number; moisturePct?: number; temperatureC?: number };
-  kc?: number;
+  /** Crop coefficient of the assessed day; null when the crop has no curve. */
+  kc?: number | null;
+  /** Why there is no soil water balance. */
+  soilWaterReason?: 'no_crop_coefficient' | null;
   management?: string;
   soilProperties?: {
     sandPct?: number;

@@ -324,7 +324,7 @@ class WaterBalanceResult(BaseModel):
     balance_mm: float
     precip_mm: float
     etc_mm: float  # ETo × Kc
-    kc: float
+    kc: float | None = None  # None: the stored day's Kc could not be confirmed
     deficit: bool
 
 

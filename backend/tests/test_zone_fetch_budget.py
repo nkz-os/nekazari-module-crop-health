@@ -7,6 +7,7 @@ import pytest
 
 from app.schemas import SoilProperties
 from app.services import context_client, pipeline
+from app.services.crop_kc import CropKc
 from app.services.zone_inputs import gather_zone_inputs
 from app.services.zonation import Zone
 
@@ -134,7 +135,7 @@ async def test_one_failing_fetch_does_not_sink_the_others():
 
 def _soil_ctx():
     return {"phenology": None, "soil": SoilProperties(field_capacity=0.27, wilting_point=0.12),
-            "root_depth_mm": 600.0, "now": NOW}
+            "root_depth_mm": 600.0, "now": NOW, "kc": CropKc(lambda day: 0.85)}
 
 
 class _Redis:

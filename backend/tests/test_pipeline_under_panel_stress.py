@@ -38,6 +38,9 @@ class FakeRedis:
             raise StoreError("redis down")
         return self.state
 
+    async def get_legacy_balance_state(self, tenant, parcel):
+        return None
+
     async def set_balance_state(self, tenant, parcel, day, sw_mm, **extras):
         self.saved.append((parcel, day, sw_mm))
         self.state = {"date": day, "sw_mm": sw_mm, **{k: v for k, v in extras.items() if v is not None}}

@@ -135,7 +135,8 @@ async def test_one_failing_fetch_does_not_sink_the_others():
 
 def _soil_ctx():
     return {"phenology": None, "soil": SoilProperties(field_capacity=0.27, wilting_point=0.12),
-            "root_depth_mm": 600.0, "now": NOW, "kc": CropKc(lambda day: 0.85)}
+            "root_depth_mm": 600.0, "now": NOW, "kc": CropKc(lambda day: 0.85),
+            "species": "OLVEU", "gdd": None, "gdd_by_day": {}, "season_start": None}
 
 
 class _Redis:
@@ -144,6 +145,9 @@ class _Redis:
 
     async def get_balance_state(self, tenant_id, parcel_id, zone_id=None):
         return self.store.get((zone_id,))
+
+    async def get_legacy_balance_state(self, tenant_id, parcel_id, zone_id=None):
+        return None
 
     async def set_balance_state(self, tenant_id, parcel_id, day, sw_mm, zone_id=None, **extras):
         self.store[(zone_id,)] = {"date": day, "sw_mm": sw_mm, **{k: v for k, v in extras.items() if v is not None}}

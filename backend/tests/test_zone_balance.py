@@ -33,6 +33,9 @@ class ZoneFakeRedis:
     async def get_balance_state(self, tenant_id, parcel_id, zone_id=None):
         return self.store.get(RedisState.balance_key(tenant_id, parcel_id, zone_id))
 
+    async def get_legacy_balance_state(self, tenant_id, parcel_id, zone_id=None):
+        return None
+
     async def set_balance_state(self, tenant_id, parcel_id, day, sw_mm, zone_id=None, **extras):
         self.store[RedisState.balance_key(tenant_id, parcel_id, zone_id)] = {
             "date": day, "sw_mm": sw_mm, **{k: v for k, v in extras.items() if v is not None},
@@ -88,7 +91,8 @@ def _zones_and_inputs(eto_a=2.0, eto_b=4.0, version_a="aaaaaaaa", devices_a=(), 
 
 def _crop_ctx():
     return {"phenology": None, "soil": SOIL, "root_depth_mm": ROOT, "now": NOW_DT,
-            "kc": CropKc(lambda day: 0.85)}
+            "kc": CropKc(lambda day: 0.85),
+            "species": "OLVEU", "gdd": None, "gdd_by_day": {}, "season_start": None}
 
 
 async def _run(redis, zones, inputs):
@@ -110,7 +114,7 @@ async def test_zones_with_own_et0_diverge_and_parcel_is_weighted_mean():
         )
     out = await _run(redis, zones, inputs)
     assert out["zA"].sw_mm > out["zB"].sw_mm
-    parcel = redis.store[f"swd:{TENANT}:{PARCEL}"]
+    parcel = redis.store[f"swd2:{TENANT}:{PARCEL}"]
     assert parcel["source"] == "zones_weighted"
     assert parcel["date"] == "2026-10-23"
     assert parcel["sw_mm"] == pytest.approx(0.75 * out["zA"].sw_mm + 0.25 * out["zB"].sw_mm, abs=1e-3)
@@ -152,12 +156,12 @@ async def test_zone_version_change_restarts_from_parcel_state(caplog):
 
     with caplog.at_level("INFO"):
         res = await advance_daily_balance(
-            redis, TENANT, PARCEL, soil=SOIL, root_depth_mm=ROOT, depletion_p=0.5, kc_on=lambda day: 1.0,
+            redis, TENANT, PARCEL, soil=SOIL, root_depth_mm=ROOT, root_on=lambda day: ROOT, depletion_p=0.5, kc_on=lambda day: 1.0,
             today=TODAY, fetch=fetch, zone_id="zA", zone_version="bbbbbbbb",
         )
     assert fetch.start == date(2026, 10, 23)  # replay starts the day after the parcel state
     assert res.sw_mm > 50.0  # from 77, not from the old zone's 10
-    assert redis.store[f"swd:{TENANT}:{PARCEL}:zA"]["zone_version"] == "bbbbbbbb"
+    assert redis.store[f"swd2:{TENANT}:{PARCEL}:zA"]["zone_version"] == "bbbbbbbb"
     assert "zone_version_changed" in caplog.text and "zA" in caplog.text
 
 
@@ -169,7 +173,7 @@ async def test_same_zone_version_keeps_own_state():
         TENANT, PARCEL, "2026-10-23", 10.0, zone_id="zA", zone_version="aaaaaaaa", root_depth_mm=ROOT
     )
     res = await advance_daily_balance(
-        redis, TENANT, PARCEL, soil=SOIL, root_depth_mm=ROOT, depletion_p=0.5, kc_on=lambda day: 1.0,
+        redis, TENANT, PARCEL, soil=SOIL, root_depth_mm=ROOT, root_on=lambda day: ROOT, depletion_p=0.5, kc_on=lambda day: 1.0,
         today=TODAY, fetch=_fetch, zone_id="zA", zone_version="aaaaaaaa",
     )
     assert res.sw_mm == pytest.approx(10.0, abs=0.01)  # state already at yesterday: nothing to step
@@ -190,7 +194,7 @@ async def test_probe_in_zone_a_changes_only_zone_a():
     assert inputs["zA"].fidelity["balance"] == "iot_sensor"
     assert inputs["zB"].fidelity["balance"] == "zone_specific"
     # The probe became zone A's anchor.
-    assert redis.store[f"swd:{TENANT}:{PARCEL}:zA"]["anchor_sw_mm"] == pytest.approx(out["zA"].sw_mm)
+    assert redis.store[f"swd2:{TENANT}:{PARCEL}:zA"]["anchor_sw_mm"] == pytest.approx(out["zA"].sw_mm)
 
 
 @pytest.mark.asyncio
@@ -205,9 +209,9 @@ async def test_unlocated_probe_corrects_every_zone_and_the_parcel_state():
     out = await _run(redis, zones, inputs)
     for zid in ("zA", "zB"):
         assert out[zid].sw_mm != pytest.approx(ref[zid].sw_mm, abs=0.01)
-        assert redis.store[f"swd:{TENANT}:{PARCEL}:{zid}"]["anchor_sw_mm"] == pytest.approx(out[zid].sw_mm)
+        assert redis.store[f"swd2:{TENANT}:{PARCEL}:{zid}"]["anchor_sw_mm"] == pytest.approx(out[zid].sw_mm)
         assert inputs[zid].fidelity["balance"] == "iot_sensor"
-    parcel = redis.store[f"swd:{TENANT}:{PARCEL}"]
+    parcel = redis.store[f"swd2:{TENANT}:{PARCEL}"]
     assert parcel["sw_mm"] == pytest.approx(0.75 * out["zA"].sw_mm + 0.25 * out["zB"].sw_mm, abs=1e-3)
 
 
@@ -224,7 +228,7 @@ async def test_zone_version_change_without_parcel_state_starts_fresh(caplog):
 
     with caplog.at_level("INFO"):
         await advance_daily_balance(
-            redis, TENANT, PARCEL, soil=SOIL, root_depth_mm=ROOT, depletion_p=0.5, kc_on=lambda day: 1.0,
+            redis, TENANT, PARCEL, soil=SOIL, root_depth_mm=ROOT, root_on=lambda day: ROOT, depletion_p=0.5, kc_on=lambda day: 1.0,
             today=TODAY, fetch=fetch, zone_id="zA", zone_version="bbbbbbbb",
         )
     assert fetch.start == date(2026, 9, 24)  # spin-up, as a zone with no state
@@ -238,7 +242,7 @@ async def test_zone_et0_overrides_parcel_et0_on_shared_days():
         await redis.set_balance_state(TENANT, PARCEL, "2026-10-20", 60.0, zone_id="zA",
                                       zone_version="aaaaaaaa", root_depth_mm=ROOT)
         return await advance_daily_balance(
-            redis, TENANT, PARCEL, soil=SOIL, root_depth_mm=ROOT, depletion_p=0.5, kc_on=lambda day: 1.0,
+            redis, TENANT, PARCEL, soil=SOIL, root_depth_mm=ROOT, root_on=lambda day: ROOT, depletion_p=0.5, kc_on=lambda day: 1.0,
             today=TODAY, fetch=_fetch, zone_id="zA", zone_version="aaaaaaaa", eto_daily=eto_daily,
         )
 

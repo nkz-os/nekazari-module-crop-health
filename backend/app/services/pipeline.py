@@ -20,6 +20,7 @@ import dataclasses
 import logging
 import math
 import statistics
+from bisect import bisect_right
 from datetime import date, datetime, timedelta, timezone
 
 import httpx
@@ -74,6 +75,7 @@ from app.services.daily_balance import (
     correct_balance_state,
     day_flows,
     soil_with_overrides,
+    legacy_as_state,
 )
 from app.services.fiware_publisher import publish_assessment
 from app.services.meteo_context import resolve_meteo_context
@@ -87,6 +89,7 @@ from app.services.parcel_link import (
     parcel_link_targets,
 )
 from app.services.redis_state import MAX_FUTURE_SKEW_S, RedisState, StoreError
+from app.services.soil_profile import soil_for_root
 from app.services.zonation import (
     zone_weights,
     resolve_zones,
@@ -607,9 +610,38 @@ def _resolve_root_depth(species: str, gdd: float | None, crop_context: any) -> f
     for p in _PERENNIAL_EPPO:
         if p in species_upper:
             return _DEFAULT_ROOT_DEPTH_PERENNIAL
-    if gdd and gdd > 0:
+    if gdd is not None and gdd >= 0:
         return min(_DEFAULT_ROOT_DEPTH_ANNUAL_MAX, _DEFAULT_ROOT_DEPTH_ANNUAL_INITIAL + _ROOT_GROWTH_RATE_PER_GDD * gdd)
     return 300.0
+
+
+def _root_by_day(
+    species: str, gdd: float | None, gdd_by_day: dict[date, float],
+    season_start: date | None, yesterday: date,
+):
+    """``day -> root depth (mm)`` for the daily balance, ending at the season's GDD.
+
+    Before sowing the root is the initial one. A day without degree days keeps the
+    root of the last day that has them; without any, the root grows evenly by date.
+    """
+    last = _resolve_root_depth(species, gdd, None)
+    if gdd is None or season_start is None:
+        return lambda day: last
+    first = _resolve_root_depth(species, 0.0, None)
+    known = sorted(gdd_by_day)
+    span = (yesterday - season_start).days
+
+    def root_on(day: date) -> float:
+        if day >= yesterday:
+            return last
+        if day < season_start:
+            return first
+        if not known:
+            return first + (last - first) * (day - season_start).days / span
+        i = bisect_right(known, day)
+        return _resolve_root_depth(species, gdd_by_day[known[i - 1]], None) if i else first
+
+    return root_on
 
 
 _PARCEL_READING_MAX_AGE_S = 3600.0
@@ -967,8 +999,13 @@ async def _stored_balance(
     if redis_state is None:
         return None
     try:
-        state = await redis_state.get_balance_state(
-            tenant_id, parcel_id, **({"zone_id": zone_id} if zone_id else {}))
+        zone = {"zone_id": zone_id} if zone_id else {}
+        state = await redis_state.get_balance_state(tenant_id, parcel_id, **zone)
+        if state is None:
+            # Until the first scheduled run writes the current format.
+            state = legacy_as_state(
+                await redis_state.get_legacy_balance_state(tenant_id, parcel_id, **zone), soil, root_depth_mm,
+            )
     except StoreError as exc:
         logger.warning("daily_balance: state unreadable for %s/%s, no balance: %s", tenant_id, parcel_id, exc)
         return None
@@ -1192,6 +1229,7 @@ async def trigger(
     )
 
     root_depth_mm = _resolve_root_depth(species, gdd, crop_context)
+    soil = soil_for_root(soil, root_depth_mm)
     depletion_p = _resolve_depletion_fraction(crop_context)
 
     # The sensor path only reads the balance: the scheduled run steps it once per
@@ -2758,6 +2796,7 @@ async def compute_assessment(
     from app.services.context_client import get_soil_properties
     soil = await get_soil_properties(parcel_id=parcel_short, tenant_id=tenant_id)
     root_depth_mm = _resolve_root_depth(species, gdd, None)
+    soil = soil_for_root(soil, root_depth_mm)
 
     # Crop context (cached 1h): the depletion fraction here, soil suitability below.
     crop_context_obj = _crop_context_for(await context_client.get_crop_context(
@@ -2787,6 +2826,7 @@ async def compute_assessment(
         "root_depth_mm": root_depth_mm,
         "kc": kc,
         "kc_value": kc.on(now.date() - timedelta(days=1)) if kc.on else None,
+        "gdd_by_day": gdd_data.get("daily") or {},
         "now": now,
         # Rainfed or irrigated: every zone assessment carries it before its severity is computed.
         "irrigation_regime": await parcel_site.parcel_regime(parcel_short, tenant_id),
@@ -2831,7 +2871,7 @@ async def compute_assessment(
     if whole:
         parcel_balance = await _scheduled_balance(
             redis_state, tenant_id, parcel_short, soil, root_depth_mm, depletion_p,
-            kc, now.date(), now_ts,
+            kc, now.date(), now_ts, crop_ctx,
         )
     else:
         zone_balances = await _scheduled_zone_balances(
@@ -2899,9 +2939,21 @@ async def compute_assessment(
     return rollup
 
 
+def _cycle_inputs(crop_ctx: dict, today: date) -> dict:
+    """What the balance needs to know of each day of the crop cycle."""
+    season_start = _cycle_day(crop_ctx.get("season_start"))
+    return {
+        "season_start": season_start,
+        "root_on": _root_by_day(
+            crop_ctx["species"], crop_ctx["gdd"], crop_ctx["gdd_by_day"], season_start,
+            today - timedelta(days=1),
+        ),
+    }
+
+
 async def _scheduled_balance(
     redis_state, tenant_id: str, parcel_id: str, soil, root_depth_mm: float,
-    depletion_p: float, kc: CropKc, today: date, now_ts: float,
+    depletion_p: float, kc: CropKc, today: date, now_ts: float, crop_ctx: dict,
 ) -> SoilWaterBalanceResult | None:
     """Step the stored balance to yesterday, then correct it with fresh open-field probes.
 
@@ -2919,7 +2971,8 @@ async def _scheduled_balance(
         balance = await advance_daily_balance(
             redis_state, tenant_id, parcel_id,
             soil=soil, root_depth_mm=root_depth_mm, depletion_p=depletion_p,
-            kc_on=kc.on, today=today, fetch=_fetch_daily_water, fetch_irrigation=_fetch_irrigation,
+            kc_on=kc.on, **_cycle_inputs(crop_ctx, today), today=today,
+            fetch=_fetch_daily_water, fetch_irrigation=_fetch_irrigation,
         )
     except Exception as exc:  # noqa: BLE001 -- fail-safe: no balance rather than no assessment
         logger.warning("daily_balance: step failed for %s/%s, no balance: %s", tenant_id, parcel_id, exc)
@@ -3026,11 +3079,19 @@ async def _write_weighted_parcel_state(
             min(date.fromisoformat(states[z]["date"]) for z in ids).isoformat(),
             mean({z: float(states[z]["sw_mm"]) for z in ids}),
             root_depth_mm=mean({z: states[z].get("root_depth_mm") for z in ids}),
+            sub_sw_mm=mean({z: states[z].get("sub_sw_mm") for z in ids}),
+            sub_assumed=any(states[z].get("sub_assumed") for z in ids),
+            sw_assumed=any(states[z].get("sw_assumed") for z in ids),
             anchor_date=anchors.pop() if anchored else None,
             anchor_sw_mm=mean({z: states[z].get("anchor_sw_mm") for z in ids}) if anchored else None,
             anchor_root_depth_mm=(
                 mean({z: states[z].get("anchor_root_depth_mm") for z in ids}) if anchored else None
             ),
+            anchor_sub_sw_mm=(
+                mean({z: states[z].get("anchor_sub_sw_mm") for z in ids}) if anchored else None
+            ),
+            anchor_sub_assumed=any(states[z].get("anchor_sub_assumed") for z in ids) if anchored else None,
+            anchor_sw_assumed=any(states[z].get("anchor_sw_assumed") for z in ids) if anchored else None,
             source="zones_weighted",
             **flows,
         )
@@ -3115,7 +3176,8 @@ async def _scheduled_zone_balances(
             balance = await advance_daily_balance(
                 redis_state, tenant_id, parcel_short,
                 soil=parcel_soil, root_depth_mm=crop_ctx["root_depth_mm"], depletion_p=depletion_p,
-                kc_on=kc.on, today=today, fetch=shared_daily, fetch_irrigation=shared_irrigation,
+                kc_on=kc.on, **_cycle_inputs(crop_ctx, today), today=today,
+                fetch=shared_daily, fetch_irrigation=shared_irrigation,
                 zone_id=z.zone_id, zone_version=z.zone_version,
                 eto_daily=eto_daily or None, fc=fc, wp=wp,
             )

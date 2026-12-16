@@ -37,6 +37,9 @@ class FakeRedis:
             raise StoreError("down")
         return self.state
 
+    async def get_legacy_balance_state(self, tenant_id, parcel_id):
+        return None
+
     async def set_balance_state(self, tenant_id, parcel_id, day, sw_mm, **extras):
         self.saved.append((day, sw_mm))
         self.flows.append((extras.get("precip_mm"), extras.get("etc_mm")))
@@ -88,7 +91,7 @@ def make_irrigation(data=None, result="ok"):
 
 async def advance(redis, fetch, fetch_irrigation=None, today=TODAY):
     return await advance_daily_balance(
-        redis, TENANT, PARCEL, soil=SOIL, root_depth_mm=ROOT, depletion_p=P,
+        redis, TENANT, PARCEL, soil=SOIL, root_depth_mm=ROOT, root_on=lambda day: ROOT, depletion_p=P,
         kc_on=lambda day: 1.0, today=today, fetch=fetch, fetch_irrigation=fetch_irrigation,
     )
 

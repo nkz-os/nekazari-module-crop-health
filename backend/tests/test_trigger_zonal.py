@@ -19,6 +19,9 @@ _Z1 = {"type": "Polygon", "coordinates": [[[10, 0], [10, 10], [20, 10], [20, 0],
 
 
 class _Redis:
+    async def get_legacy_balance_state(self, *a, **k):
+        return None
+
     async def get_balance_state(self, *a, **k):
         return None
 
@@ -47,7 +50,9 @@ def _patch_trigger(monkeypatch, *, zones, device_coords):
         return {"rh_pct": 55.0}
 
     async def _soil(*a, **k):
-        return types.SimpleNamespace(has_data=False)
+        from app.schemas import SoilProperties
+
+        return SoilProperties()
 
     async def _geom(*a, **k):
         return _Z0

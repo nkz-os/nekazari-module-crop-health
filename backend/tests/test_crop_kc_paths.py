@@ -15,6 +15,8 @@ from tests.test_zone_balance import ZoneFakeRedis, _rows
 FLAT = {"available": True, "reason": None, "perennial": False, "confidence": "medium", "kcBeforeSowing": 0.4,
         "days": {"points": [[0, 0.4], [400, 0.4]]}, "thermal": None}
 NONE = {"available": False, "reason": "no_stage_lengths", "perennial": False}
+# An annual crop without degree days: a constant 300 mm root.
+CYCLE = {"species": "TRZDU", "gdd": None, "gdd_by_day": {}, "season_start": None}
 SOIL = SoilProperties(field_capacity=0.30, wilting_point=0.10)
 TODAY = date(2026, 12, 16)
 YESTERDAY = TODAY - timedelta(days=1)
@@ -84,7 +86,7 @@ def _weather(monkeypatch):
 
 
 async def _whole(redis, kc):
-    return await pipeline._scheduled_balance(redis, "t", "p1", SOIL, 300.0, 0.5, kc, TODAY, 0.0)
+    return await pipeline._scheduled_balance(redis, "t", "p1", SOIL, 300.0, 0.5, kc, TODAY, 0.0, CYCLE)
 
 
 @pytest.mark.asyncio
@@ -127,7 +129,7 @@ async def test_without_kc_nothing_is_stepped_nor_lost(monkeypatch, reason, kept)
     zones, inputs = _zonal()
     by_zone = await pipeline._scheduled_zone_balances(
         "urn:p1", "p1", "t", zones, inputs,
-        {"soil": SOIL, "root_depth_mm": 300.0, "kc": kc, "now": datetime(2026, 12, 16, tzinfo=timezone.utc)},
+        {**CYCLE, "soil": SOIL, "root_depth_mm": 300.0, "kc": kc, "now": datetime(2026, 12, 16, tzinfo=timezone.utc)},
         redis_state=redis, depletion_p=0.5, now_ts=0.0)
 
     assert redis.store == before

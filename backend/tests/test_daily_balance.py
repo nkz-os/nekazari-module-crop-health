@@ -107,10 +107,10 @@ def test_step_day_et_uses_kc():
 
 
 @pytest.mark.asyncio
-async def test_spinup_steps_30_days_when_no_state():
+async def test_rebuild_steps_90_days_when_no_state():
     redis, fetch = FakeRedis(), make_fetch()
     res = await advance(redis, fetch)
-    assert fetch.calls == [(date(2026, 9, 24), date(2026, 10, 23))]
+    assert fetch.calls == [(date(2026, 7, 26), date(2026, 10, 23))]
     assert redis.saved[-1][0] == "2026-10-23"
     assert res is not None and res.soil_moisture_confidence != "low"
     assert redis.locked == [(f"swd-lock:{TENANT}:{PARCEL}", 120)]
@@ -236,7 +236,7 @@ async def test_stale_state_with_fetch_failure_returns_none():
 @pytest.mark.asyncio
 async def test_stale_state_with_first_day_missing_returns_none():
     redis = FakeRedis(state={"date": "2026-09-01", "sw_mm": 50.0})
-    assert await advance(redis, make_fetch({"2026-09-24": (None, 3.0)})) is None
+    assert await advance(redis, make_fetch({"2026-07-26": (None, 3.0)})) is None
     assert redis.saved == []
 
 

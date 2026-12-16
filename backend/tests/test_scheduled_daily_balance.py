@@ -80,7 +80,7 @@ async def test_scheduled_run_steps_and_saves(monkeypatch):
     redis = FakeRedis()
     published, fetch = _setup_scheduled(monkeypatch, redis)
     out = await pipeline.compute_assessment(URN, TENANT)
-    assert fetch.calls == [(TENANT, PARCEL, YDAY - timedelta(days=29), YDAY)]
+    assert fetch.calls == [(TENANT, PARCEL, YDAY - timedelta(days=89), YDAY)]
     assert len(redis.saved) == 1
     parcel, day, sw = redis.saved[0]
     assert (parcel, day) == (PARCEL, YESTERDAY)
@@ -225,7 +225,7 @@ async def test_scheduled_run_passes_irrigation(monkeypatch):
     irrigation = _irrigation({YESTERDAY: 5.0})
     _setup_scheduled(monkeypatch, wet, irrigation=irrigation)
     await pipeline.compute_assessment(URN, TENANT)
-    assert irrigation.calls == [(TENANT, PARCEL, YDAY - timedelta(days=29), YDAY)]
+    assert irrigation.calls == [(TENANT, PARCEL, YDAY - timedelta(days=89), YDAY)]
     assert wet.state["sw_mm"] == pytest.approx(dry.state["sw_mm"] + 5.0, abs=0.01)
     assert wet.state["anchor_date"] == (YDAY - timedelta(days=7)).isoformat()
 

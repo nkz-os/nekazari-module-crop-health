@@ -122,16 +122,16 @@ async def test_confidence_is_low_only_while_assumed_subsoil_water_is_in_the_root
     assert wet.soil_moisture_confidence == "medium"
 
 
-def test_rebuild_starts_at_sowing_with_at_least_the_spin_up():
-    assert rebuild_start(date(2026, 10, 20), YESTERDAY) == date(2026, 10, 20)
-    assert rebuild_start(date(2026, 12, 12), YESTERDAY) == YESTERDAY - timedelta(days=29)
-    assert rebuild_start(None, YESTERDAY) == YESTERDAY - timedelta(days=29)
+def test_rebuild_starts_at_sowing_and_at_least_ninety_days_back():
+    assert rebuild_start(date(2026, 8, 20), YESTERDAY) == date(2026, 8, 20)
+    assert rebuild_start(date(2026, 12, 12), YESTERDAY) == YESTERDAY - timedelta(days=89)
+    assert rebuild_start(None, YESTERDAY) == YESTERDAY - timedelta(days=89)
     assert rebuild_start(date(2020, 1, 1), YESTERDAY) == YESTERDAY - timedelta(days=399)
 
 
 @pytest.mark.asyncio
 async def test_first_run_rebuilds_the_cycle_in_one_request_with_each_days_root_and_kc():
-    sowing = date(2026, 10, 20)
+    sowing = date(2026, 9, 1)
     kcs, roots = [], []
 
     def kc_on(d):
@@ -145,7 +145,7 @@ async def test_first_run_rebuilds_the_cycle_in_one_request_with_each_days_root_a
     store, fetch = Store(legacy={"date": YESTERDAY.isoformat(), "sw_mm": 1.0, "root_depth_mm": 262.0}), weather(1.0, 1.0)
     res = await advance(store, fetch, root_on, kc_on=kc_on, season_start=sowing)
     assert fetch.calls == [(sowing, YESTERDAY)]
-    assert kcs[0] == sowing and len(set(kcs)) == 57 and set(kcs) <= set(roots)
+    assert kcs[0] == sowing and len(set(kcs)) == 106 and set(kcs) <= set(roots)
     assert res.sw_mm > 1.0  # the old state's water is not used
 
 
@@ -157,7 +157,7 @@ async def test_a_rebuild_equals_stepping_day_by_day():
     whole = Store()
     await advance(whole, series, root_on, season_start=sowing)
     daily = Store()
-    for i in range(5, -1, -1):  # from the fifth day back the spin-up reaches sowing too
+    for i in range(5, -1, -1):
         day = TODAY - timedelta(days=i)
         await advance_daily_balance(
             daily, "tenant-a", "p-1", soil=SOIL, root_depth_mm=root_on(day), root_on=root_on,
@@ -179,7 +179,10 @@ async def test_missing_days_fall_back_to_the_old_state_keeping_its_level():
     # 10 of 100 mm with the first horizon alone -> 10 % of the root zone's 90 mm.
     assert (res.sw_mm, res.sw_ratio) == (pytest.approx(9.0), pytest.approx(0.1))
     assert res.soil_moisture_confidence == "low"
-    assert store.state["anchor_date"] == LEGACY["date"] and store.state["date"] == YESTERDAY.isoformat()
+    # Nothing is saved: a saved state would end the rebuild, which is tried again the next night.
+    assert store.writes == 0 and store.legacy == LEGACY
+    again = await advance(store, weather(), lambda d: 500.0, soil=soil_for_root(LAYERED, 500.0))
+    assert again.sw_ratio == pytest.approx(0.5) and store.writes == 1
 
 
 @pytest.mark.asyncio
@@ -196,6 +199,25 @@ async def test_missing_days_without_an_old_state_save_what_was_stepped():
     res = await advance(store, weather(missing=(YESTERDAY,)), lambda d: 300.0)
     assert store.state["date"] == (YESTERDAY - timedelta(days=1)).isoformat()
     assert res.soil_moisture_confidence == "low"
+
+
+@pytest.mark.asyncio
+async def test_a_rebuild_cut_long_ago_is_not_todays_balance():
+    store = Store()
+    assert await advance(store, weather(missing=(YESTERDAY - timedelta(days=40),)), lambda d: 300.0) is None
+    assert store.writes == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("age,used", [(30, True), (31, False)])
+async def test_the_longer_rebuild_does_not_make_an_old_state_valid(age, used):
+    old = saved(1.0, 300.0, 0.0, day=YESTERDAY - timedelta(days=age))
+    fetch = weather()
+    res = await advance(Store(dict(old)), fetch, lambda d: 300.0)
+    assert fetch.calls[0][0] == (YESTERDAY - timedelta(days=age - 1 if used else 89))
+    assert (res.sw_mm == pytest.approx(1.0)) is used
+    failed = await advance(Store(dict(old)), no_weather, lambda d: 300.0)
+    assert (failed is not None) is used
 
 
 @pytest.mark.asyncio

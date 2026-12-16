@@ -231,7 +231,7 @@ async def test_zone_version_change_without_parcel_state_starts_fresh(caplog):
             redis, TENANT, PARCEL, soil=SOIL, root_depth_mm=ROOT, root_on=lambda day: ROOT, depletion_p=0.5, kc_on=lambda day: 1.0,
             today=TODAY, fetch=fetch, zone_id="zA", zone_version="bbbbbbbb",
         )
-    assert fetch.start == date(2026, 9, 24)  # spin-up, as a zone with no state
+    assert fetch.start == date(2026, 7, 26)  # a rebuild, as a zone with no state
     assert "fallback=fresh" in caplog.text and "zone_version_changed" in caplog.text
 
 

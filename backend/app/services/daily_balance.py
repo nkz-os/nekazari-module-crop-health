@@ -30,6 +30,9 @@ logger = logging.getLogger(__name__)
 
 SPINUP_DAYS = 30
 REPLAY_DAYS = 7
+# A rebuild starts with an assumed water: far enough back for the rain to decide, not the assumption.
+# How old a saved state may be is SPINUP_DAYS, not this.
+REBUILD_MIN_DAYS = 90
 REBUILD_MAX_DAYS = 400  # weather-api's longest daily range
 BALANCE_LOCK_TTL_S = 120
 # The day's flows saved with the state: all four, or the read-back has none.
@@ -84,8 +87,8 @@ def legacy_as_state(state: dict | None, soil, default_root_mm: float) -> dict | 
 
 
 def rebuild_start(season_start: date | None, yesterday: date) -> date:
-    """First day of a rebuild: sowing, at least the spin-up and at most the daily range."""
-    start = yesterday - timedelta(days=SPINUP_DAYS - 1)
+    """First day of a rebuild: sowing, at least REBUILD_MIN_DAYS and at most the daily range."""
+    start = yesterday - timedelta(days=REBUILD_MIN_DAYS - 1)
     if season_start is not None:
         start = min(start, season_start)
     return max(start, yesterday - timedelta(days=REBUILD_MAX_DAYS - 1))
@@ -462,8 +465,9 @@ async def advance_daily_balance(
                 "daily_balance: rebuild of %s/%s stopped at %s, stepping on from the previous state of %s",
                 tenant_id, parcel_id, gap.isoformat(), legacy[0].isoformat(),
             )
-            base, stepped_anchor = legacy, None
-            result, last_day, _, _, end = step_from(legacy[0] + timedelta(days=1), legacy[1])
+            result = step_from(legacy[0] + timedelta(days=1), legacy[1])[0]
+            # Not saved: a saved state would end the rebuild, which is tried again on the next run.
+            return _low(result if result is not None else state_result)
         new_anchor = stepped_anchor or base
         if state_day is not None and gap is not None and gap <= state_day:
             # A gap on an old, already-stepped day: never move the state backwards; step on
@@ -479,6 +483,8 @@ async def advance_daily_balance(
         if result is None:
             return _low(state_result) if state_result is not None else None
 
+        if last_day < window_start:
+            return None  # a rebuild cut long ago says nothing about today; tried again on the next run
         if new_anchor is None:
             # A rebuild that stopped before any day was a week old: its last day.
             new_anchor = (last_day, end)

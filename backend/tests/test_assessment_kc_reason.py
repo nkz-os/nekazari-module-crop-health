@@ -1,4 +1,5 @@
 """The API says why an assessment has no soil water balance, and never blames the crop for a failed read."""
+import asyncio
 import types
 
 import pytest
@@ -65,3 +66,14 @@ async def test_no_reason_and_no_request_when_it_is_not_about_the_coefficient(mon
 
 def test_the_mapper_gives_the_kc():
     assert map_entity_to_assessment({"id": "urn:x", "kc": prop(0.7)})["kc"] == 0.7
+
+
+@pytest.mark.asyncio
+async def test_a_curve_that_does_not_answer_does_not_hold_the_assessment(monkeypatch):
+    async def never(*a, **k):
+        await asyncio.sleep(30)
+
+    monkeypatch.setattr(assessments, "_REASON_TIMEOUT_S", 0.05, raising=False)
+    monkeypatch.setattr(context_client, "get_kc_curve", never)
+    reason = await asyncio.wait_for(assessments._no_balance_reason({}, {"cropSpecies": "TRZDU"}), 1.0)
+    assert reason == "coefficient_unavailable"

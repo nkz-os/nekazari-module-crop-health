@@ -540,7 +540,7 @@ const en = {
             noBalance: {
                 no_crop_coefficient: 'No water balance: there is no sourced crop coefficient (Kc) for this crop.',
                 sowing_unknown: 'No water balance: the crop has no sowing date.',
-                coefficient_unavailable: 'No water balance: the crop coefficient (Kc) could not be read in the last assessment.',
+                coefficient_unavailable: 'No water balance: the crop coefficient (Kc) could not be read.',
             },
             phenologyDeviation: 'Phenology deviation',
             vhiLabel: 'VHI / ASIS (drought)',
@@ -1107,7 +1107,7 @@ const es = {
             noBalance: {
                 no_crop_coefficient: 'Sin balance de agua: no hay un coeficiente de cultivo (Kc) con fuente para este cultivo.',
                 sowing_unknown: 'Sin balance de agua: falta la fecha de siembra del cultivo.',
-                coefficient_unavailable: 'Sin balance de agua: no se pudo leer el coeficiente de cultivo (Kc) en la última evaluación.',
+                coefficient_unavailable: 'Sin balance de agua: no se pudo leer el coeficiente de cultivo (Kc).',
             },
             phenologyDeviation: 'Desviación fenológica',
             vhiLabel: 'VHI / ASIS (sequía)',
@@ -1672,7 +1672,7 @@ const ca = {
             noBalance: {
                 no_crop_coefficient: 'Sense balanç d\'aigua: no hi ha un coeficient de cultiu (Kc) amb font per a aquest cultiu.',
                 sowing_unknown: 'Sense balanç d\'aigua: falta la data de sembra del cultiu.',
-                coefficient_unavailable: 'Sense balanç d\'aigua: no s\'ha pogut llegir el coeficient de cultiu (Kc) en l\'última avaluació.',
+                coefficient_unavailable: 'Sense balanç d\'aigua: no s\'ha pogut llegir el coeficient de cultiu (Kc).',
             },
             phenologyDeviation: 'Desviació fenològica',
             vhiLabel: 'VHI / ASIS (sequera)',
@@ -2206,7 +2206,7 @@ const eu = {
             noBalance: {
                 no_crop_coefficient: 'Ur-balantzerik ez: ez dago iturria duen laborantza-koefizienterik (Kc) labore honetarako.',
                 sowing_unknown: 'Ur-balantzerik ez: laborearen ereite-data falta da.',
-                coefficient_unavailable: 'Ur-balantzerik ez: ezin izan da laborantza-koefizientea (Kc) irakurri azken ebaluazioan.',
+                coefficient_unavailable: 'Ur-balantzerik ez: ezin izan da laborantza-koefizientea (Kc) irakurri.',
             },
             phenologyDeviation: 'Fenologia desbideratzea',
             vhiLabel: 'VHI / ASIS (lehorte)',
@@ -2740,7 +2740,7 @@ const fr = {
             noBalance: {
                 no_crop_coefficient: 'Pas de bilan hydrique : aucun coefficient cultural (Kc) sourcé pour cette culture.',
                 sowing_unknown: 'Pas de bilan hydrique : la date de semis manque.',
-                coefficient_unavailable: 'Pas de bilan hydrique : le coefficient cultural (Kc) n\'a pas pu être lu lors de la dernière évaluation.',
+                coefficient_unavailable: 'Pas de bilan hydrique : le coefficient cultural (Kc) n\'a pas pu être lu.',
             },
             phenologyDeviation: 'Écart phénologique',
             vhiLabel: 'VHI / ASIS (sécheresse)',
@@ -3274,7 +3274,7 @@ const pt = {
             noBalance: {
                 no_crop_coefficient: 'Sem balanço hídrico: não há um coeficiente cultural (Kc) com fonte para esta cultura.',
                 sowing_unknown: 'Sem balanço hídrico: falta a data de sementeira da cultura.',
-                coefficient_unavailable: 'Sem balanço hídrico: não foi possível ler o coeficiente cultural (Kc) na última avaliação.',
+                coefficient_unavailable: 'Sem balanço hídrico: não foi possível ler o coeficiente cultural (Kc).',
             },
             phenologyDeviation: 'Desvio fenológico',
             vhiLabel: 'VHI / ASIS (seca)',

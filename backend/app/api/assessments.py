@@ -459,6 +459,10 @@ async def _latest_worklist(request: Request, tenant_id: str, parcel_id: str,
         return {}
 
 
+# The reason is a detail of the answer: it never holds the assessment for longer.
+_REASON_TIMEOUT_S = 2.0
+
+
 async def _no_balance_reason(entity: dict, assessment: dict) -> str | None:
     """Why an assessed crop has neither balance nor Kc, asked to the curve itself.
 
@@ -472,7 +476,11 @@ async def _no_balance_reason(entity: dict, assessment: dict) -> str | None:
         sowing = date.fromisoformat(str(prop_value(entity, "seasonStart") or "")[:10])
     except ValueError:
         sowing = None
-    curve = await context_client.get_kc_curve(species, sowing)
+    try:
+        curve = await asyncio.wait_for(context_client.get_kc_curve(species, sowing), _REASON_TIMEOUT_S)
+    except asyncio.TimeoutError:
+        logger.warning("no balance reason: no answer from the Kc curve in %.1f s (species=%s)", _REASON_TIMEOUT_S, species)
+        curve = None
     if not curve or curve.get("available") or curve.get("perennial"):
         return "coefficient_unavailable"
     return "sowing_unknown" if curve.get("reason") == "sowing_unknown" else "no_crop_coefficient"
@@ -492,8 +500,11 @@ async def latest_assessments(
         if entities:
             latest = max(entities, key=lambda e: prop_value(e, "assessedAt", ""))
             assessments = [map_entity_to_assessment(latest)]
-            assessments[0]["soilWaterReason"] = await _no_balance_reason(latest, assessments[0])
-            extra = await _latest_worklist(request, tenant_id, parcelId, latest, assessments[0])
+            extra, reason = await asyncio.gather(
+                _latest_worklist(request, tenant_id, parcelId, latest, assessments[0]),
+                _no_balance_reason(latest, assessments[0]),
+            )
+            assessments[0]["soilWaterReason"] = reason
         else:
             assessments = []
             extra = await _latest_worklist(request, tenant_id, parcelId, None, {})

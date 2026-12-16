@@ -7,7 +7,7 @@ import logging
 from datetime import date, datetime, timedelta, timezone
 
 import httpx
-from fastapi import APIRouter, Query, Request
+from fastapi import APIRouter, HTTPException, Query, Request
 
 from app.api.assessment_mapper import (
     dedupe_latest_per_parcel,
@@ -498,6 +498,10 @@ async def all_assessments(request: Request):
     return await latest_assessments(request, parcelId="")
 
 
+class HistoryUnavailable(Exception):
+    """The assessment series could not be read: not the same as a parcel without assessments."""
+
+
 async def _history_points(
     request: Request,
     parcel_id: str,
@@ -505,7 +509,10 @@ async def _history_points(
     from_: date | None = None,
     to: date | None = None,
 ) -> list[dict]:
-    """CropHealthAssessment series for a parcel, oldest first; [] on any failure."""
+    """CropHealthAssessment series for a parcel, oldest first; [] when it has none.
+
+    Raises HistoryUnavailable when the series could not be read.
+    """
     try:
         settings = get_settings()
         start = from_ or (datetime.now(timezone.utc).date() - timedelta(days=days))
@@ -543,10 +550,11 @@ async def _history_points(
             e.response.status_code,
             parcel_id,
         )
-        return []
+        raise HistoryUnavailable(f"HTTP {e.response.status_code}") from e
     except Exception as e:
-        logger.error("History query failed: %s", e)
-        return []
+        # A timeout has no message of its own: without its type the log line was empty.
+        logger.error("History query failed: %s %s (parcel=%s)", type(e).__name__, e, parcel_id)
+        raise HistoryUnavailable(type(e).__name__) from e
 
 
 @router.get("/assessments/history")
@@ -562,10 +570,15 @@ async def assessment_history(
     Range: ``from``/``to`` (UTC dates, ``to`` inclusive). Without ``from`` it is
     ``today - days``; without ``to`` the reader's default (now) applies.
     Queries timeseries-reader (no direct DB access), forwarding the caller's auth.
+    503 when the series could not be read: an empty list only means "no assessments".
     """
     if not parcelId:
         return {"points": []}
-    return {"points": await _history_points(request, parcelId, days, from_=from_, to=to)}
+    try:
+        points = await _history_points(request, parcelId, days, from_=from_, to=to)
+    except HistoryUnavailable as exc:
+        raise HTTPException(status_code=503, detail={"code": "history_unavailable"}) from exc
+    return {"points": points}
 
 
 @router.get("/assessments/correlation")

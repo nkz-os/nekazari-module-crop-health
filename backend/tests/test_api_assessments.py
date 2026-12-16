@@ -442,7 +442,7 @@ class TestHistory:
         assert "Authorization" not in headers
         assert "X-Auth-Signature" not in headers
 
-    def test_reader_error_logs_status_and_returns_empty(self, client, caplog):
+    def test_reader_error_logs_status_and_is_not_an_empty_series(self, client, caplog):
         import httpx
 
         with patch("httpx.AsyncClient") as mock_http:
@@ -456,11 +456,33 @@ class TestHistory:
             mock_http.return_value.__aenter__.return_value.get = get
             with caplog.at_level("ERROR", logger="app.api.assessments"):
                 resp = client.get("/api/crop-health/assessments/history?parcelId=parcel-a")
-        assert resp.status_code == 200
-        assert resp.json() == {"points": []}
+        assert resp.status_code == 503
+        assert resp.json() == {"detail": {"code": "history_unavailable"}}
         assert any(
             r.levelname == "ERROR" and "HTTP 401" in r.getMessage() for r in caplog.records
         )
+
+    def test_reader_timeout_is_not_an_empty_series_and_names_its_cause(self, client, caplog):
+        import httpx
+
+        with patch("httpx.AsyncClient") as mock_http:
+            get = AsyncMock(side_effect=httpx.ReadTimeout(""))
+            mock_http.return_value.__aenter__.return_value.get = get
+            with caplog.at_level("ERROR", logger="app.api.assessments"):
+                resp = client.get("/api/crop-health/assessments/history?parcelId=parcel-a")
+        assert resp.status_code == 503
+        assert resp.json() == {"detail": {"code": "history_unavailable"}}
+        assert any("ReadTimeout" in r.getMessage() and "parcel-a" in r.getMessage() for r in caplog.records)
+
+    def test_parcel_without_assessments_is_still_an_empty_series(self, client):
+        with patch("httpx.AsyncClient") as mock_http:
+            mock_resp = MagicMock()
+            mock_resp.raise_for_status = MagicMock()
+            mock_resp.json = MagicMock(return_value={"data": []})
+            mock_http.return_value.__aenter__.return_value.get = AsyncMock(return_value=mock_resp)
+            resp = client.get("/api/crop-health/assessments/history?parcelId=parcel-a")
+        assert resp.status_code == 200
+        assert resp.json() == {"points": []}
 
     def test_correlation_forwards_auth(self, client):
         with patch("app.api.assessments.OrionClient") as mock_cls, \

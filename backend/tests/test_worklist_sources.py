@@ -108,6 +108,19 @@ async def test_gather_maps_exceptions_and_skips_history():
 
 
 @pytest.mark.asyncio
+@respx.mock
+async def test_unreadable_history_does_not_take_the_parcel_off_the_list():
+    from starlette.requests import Request
+
+    respx.get(url__regex=r".*/type/CropHealthAssessment/parcel/p1/data.*").mock(side_effect=httpx.ReadTimeout(""))
+    request = Request({"type": "http", "headers": [], "state": {"tenant_id": TENANT}})
+    with patch.object(ws, "fetch_timeline", AsyncMock(return_value=[])), \
+         patch.object(ws, "fetch_agro_status", AsyncMock(return_value={"a": 1})):
+        out = await ws.gather_parcel_inputs(request, None, TENANT, SHORT, with_history=True)
+    assert out == {"timeline": [], "agro": {"a": 1}, "forecast": None, "history": []}
+
+
+@pytest.mark.asyncio
 async def test_alert_rows_carry_id_and_are_unfiltered():
     from app.api import assessments
 

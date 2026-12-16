@@ -20,6 +20,7 @@ import dataclasses
 import logging
 import math
 import statistics
+from bisect import bisect_right
 from datetime import date, datetime, timedelta, timezone
 
 import httpx
@@ -74,6 +75,7 @@ from app.services.daily_balance import (
     correct_balance_state,
     day_flows,
     soil_with_overrides,
+    legacy_as_state,
 )
 from app.services.fiware_publisher import publish_assessment
 from app.services.meteo_context import resolve_meteo_context
@@ -87,6 +89,7 @@ from app.services.parcel_link import (
     parcel_link_targets,
 )
 from app.services.redis_state import MAX_FUTURE_SKEW_S, RedisState, StoreError
+from app.services.soil_profile import soil_for_root
 from app.services.zonation import (
     zone_weights,
     resolve_zones,
@@ -587,9 +590,10 @@ def _determine_action(severity: Severity, regime: str | None = None) -> Recommen
 
 # ── Root depth resolution ─────────────────────────────────────────────────
 
+# bioorch says whether a crop is perennial; this list is for when it does not answer.
 _PERENNIAL_EPPO = {
     "OLV", "OLEU", "VITIS", "PRMND", "PRMDO", "PRMPE", "CITRU",
-    "PSTCI", "JUREG", "ACTDE", "PRNAR",
+    "PSTCI", "JUREG", "ACTDE", "PRNAR", "VITVI", "PRNDU",
 }
 _DEFAULT_ROOT_DEPTH_PERENNIAL = 800.0
 _DEFAULT_ROOT_DEPTH_ANNUAL_INITIAL = 150.0
@@ -597,19 +601,58 @@ _DEFAULT_ROOT_DEPTH_ANNUAL_MAX = 800.0
 _ROOT_GROWTH_RATE_PER_GDD = 0.7
 
 
-def _resolve_root_depth(species: str, gdd: float | None, crop_context: any) -> float:
-    """Resolve effective root depth for the current crop and stage."""
+def _resolve_root_depth(
+    species: str, gdd: float | None, crop_context: any, kc: CropKc | None = None,
+    season_start: date | None = None, day: date | None = None,
+) -> float:
+    """Root depth (mm) with ``gdd`` degree days accumulated, or by ``day`` without them.
+
+    By date the root reaches its maximum when mid-season starts (FAO-56 chapter 8), on
+    the same stage lengths as the crop coefficient.
+    """
     if crop_context and hasattr(crop_context, 'phenology'):
         phen = crop_context.phenology
         if phen and hasattr(phen, 'root_depth_mm') and phen.root_depth_mm:
             return float(phen.root_depth_mm)
     species_upper = species.upper() if species else ""
-    for p in _PERENNIAL_EPPO:
-        if p in species_upper:
-            return _DEFAULT_ROOT_DEPTH_PERENNIAL
-    if gdd and gdd > 0:
+    if (kc is not None and kc.perennial) or any(p in species_upper for p in _PERENNIAL_EPPO):
+        return _DEFAULT_ROOT_DEPTH_PERENNIAL
+    if gdd is not None and gdd >= 0:
         return min(_DEFAULT_ROOT_DEPTH_ANNUAL_MAX, _DEFAULT_ROOT_DEPTH_ANNUAL_INITIAL + _ROOT_GROWTH_RATE_PER_GDD * gdd)
+    if kc is not None and kc.full_day and season_start is not None and day is not None:
+        grown = min(1.0, max(0.0, ((day - season_start).days + 1) / kc.full_day))
+        return _DEFAULT_ROOT_DEPTH_ANNUAL_INITIAL + grown * (
+            _DEFAULT_ROOT_DEPTH_ANNUAL_MAX - _DEFAULT_ROOT_DEPTH_ANNUAL_INITIAL)
     return 300.0
+
+
+def _root_by_day(
+    species: str, gdd: float | None, gdd_by_day: dict[date, float],
+    season_start: date | None, yesterday: date, kc: CropKc | None = None,
+):
+    """``day -> root depth (mm)`` for the daily balance, ending at the season's GDD.
+
+    Before sowing the root is the initial one. A day without degree days keeps the
+    root of the last day that has them; without any, the root grows evenly by date.
+    """
+    if gdd is None or season_start is None:
+        return lambda day: _resolve_root_depth(species, gdd, None, kc, season_start, day)
+    last = _resolve_root_depth(species, gdd, None, kc)
+    first = _resolve_root_depth(species, 0.0, None, kc)
+    known = sorted(gdd_by_day)
+    span = (yesterday - season_start).days
+
+    def root_on(day: date) -> float:
+        if day >= yesterday:
+            return last
+        if day < season_start:
+            return first
+        if not known:
+            return first + (last - first) * (day - season_start).days / span
+        i = bisect_right(known, day)
+        return _resolve_root_depth(species, gdd_by_day[known[i - 1]], None, kc) if i else first
+
+    return root_on
 
 
 _PARCEL_READING_MAX_AGE_S = 3600.0
@@ -631,6 +674,8 @@ _WATER_STRESS_OPTIONAL_ATTRS = (
     # A parcel assessed whole after a zonal run of the same day must not keep naming a zone.
     "nkz:worstZoneId", "nkz:worstZoneRank", "nkz:zoneSpread",
 )
+# Published together when the crop has a sourced stage table, the first one always.
+_STAGE_ATTRS = ("phenologyStage", "gddAccumulated", "phenologyDeviation", "stageProgressPct")
 # Published together with the soil water balance, the first one always.
 _BALANCE_ATTRS = (
     "soilWaterMm", "soilAWCmm", "soilWaterRatio", "soilWaterConfidence", "soilStressLevel", "soilRAWmm",
@@ -642,17 +687,21 @@ _AIR_TEMP_RANGE_C = (-50.0, 60.0)
 _RH_RANGE_PCT = (0.0, 100.0)
 
 
-async def _clear_stale_water_stress(entity: dict, tenant_id: str, *, zone: bool = False) -> None:
+async def _clear_stale_water_stress(
+    entity: dict, tenant_id: str, *, zone: bool = False, stage_table=None,
+) -> None:
     """Delete the optional attributes the payload omitted (best-effort).
 
     Orion merges on upsert, so an omitted attribute would keep its earlier value
     next to a newer fidelity. 404 (already absent) is success; any other failure
-    is logged and never fails the publish. A ``zone`` entity only carries the balance group.
+    is logged and never fails the publish. A ``zone`` entity only carries the balance and stage groups.
+    An unread ``stage_table`` says nothing about the crop: the day's earlier stage stays.
     """
     optional = () if zone else _WATER_STRESS_OPTIONAL_ATTRS
     missing = [a for a in optional if a not in entity]
-    no_balance = _BALANCE_ATTRS[0] not in entity
-    if not (missing or no_balance) or not tenant_id:
+    groups = (_BALANCE_ATTRS,) if getattr(stage_table, "unread", False) else (_BALANCE_ATTRS, _STAGE_ATTRS)
+    absent = [group for group in groups if group[0] not in entity]
+    if not (missing or absent) or not tenant_id:
         return
     try:
         from nkz_platform_sdk.orion import OrionClient
@@ -682,11 +731,12 @@ async def _clear_stale_water_stress(entity: dict, tenant_id: str, *, zone: bool 
     try:
         for attr in missing:
             await delete(attr)
-        # Most entities without a balance never had one: the first attribute tells.
-        if no_balance and await delete(_BALANCE_ATTRS[0]):
-            for attr in _BALANCE_ATTRS[1:]:
-                if attr not in entity:
-                    await delete(attr)
+        # Most entities without a group never had it: the first attribute tells.
+        for group in absent:
+            if await delete(group[0]):
+                for attr in group[1:]:
+                    if attr not in entity:
+                        await delete(attr)
     finally:
         try:
             await client.close()
@@ -938,6 +988,11 @@ async def _resolve_crop_kc(
     return res
 
 
+def _low_without_degree_days(kc: CropKc, gdd: float | None) -> CropKc:
+    """Without the season's degree days the root grows by date: an estimate, so low confidence."""
+    return kc if gdd is not None or kc.on is None else dataclasses.replace(kc, low=True)
+
+
 def _cycle_day(raw) -> date | None:
     if isinstance(raw, date):
         return raw
@@ -967,8 +1022,13 @@ async def _stored_balance(
     if redis_state is None:
         return None
     try:
-        state = await redis_state.get_balance_state(
-            tenant_id, parcel_id, **({"zone_id": zone_id} if zone_id else {}))
+        zone = {"zone_id": zone_id} if zone_id else {}
+        state = await redis_state.get_balance_state(tenant_id, parcel_id, **zone)
+        if state is None:
+            # Until the first scheduled run writes the current format.
+            state = legacy_as_state(
+                await redis_state.get_legacy_balance_state(tenant_id, parcel_id, **zone), soil, root_depth_mm,
+            )
     except StoreError as exc:
         logger.warning("daily_balance: state unreadable for %s/%s, no balance: %s", tenant_id, parcel_id, exc)
         return None
@@ -1113,7 +1173,7 @@ async def trigger(
         stage_table = await parcel_site.get_parcel_stage_table(species, effective_parcel, tenant_id)
     except Exception as exc:
         logger.warning("pipeline: get_phenology_stages failed for %s — empty table: %s", species, exc)
-        stage_table = {}
+        stage_table = StageTable(unread=True)
 
     # GDD with resolved season start (field-op reality > AgriCrop plan > default)
     gdd = None
@@ -1128,7 +1188,7 @@ async def trigger(
             base_temp=gdd_base_temp,
             upper_cutoff=gdd_upper_cutoff,
             **parcel_site.gdd_kwargs(stage_table),
-        ) if season_start else None
+        ) if season_start and stage_table else None
         if gdd_data and gdd_data.get("gdd_total"):
             gdd = float(gdd_data["gdd_total"])
         gdd_by_day = (gdd_data or {}).get("daily") or {}
@@ -1156,8 +1216,8 @@ async def trigger(
     et0_fidelity = meteo.fidelity.get("et0_mm", "unavailable")
 
     now = datetime.fromtimestamp(now_ts, tz=timezone.utc)
-    kc = await _resolve_crop_kc(
-        species, season_start, gdd_by_day, stage_table, phenology, effective_parcel, tenant_id, now.date())
+    kc = _low_without_degree_days(await _resolve_crop_kc(
+        species, season_start, gdd_by_day, stage_table, phenology, effective_parcel, tenant_id, now.date()), gdd)
     kc_value = kc.on(now.date() - timedelta(days=1)) if kc.on else None
 
     def _mk_assessment(zone: Zone | None) -> CropHealthAssessment:
@@ -1169,7 +1229,8 @@ async def trigger(
             crop_species=species if species != "generic" else None,
             crop_name=species,
             variety_name=variety_name,
-            phenology_stage=phenology.stage if phenology else None,
+            season_start=season_start,
+            phenology_stage=phenology.stage if phenology and stage_table else None,
             gdd_accumulated=gdd,
             kc=kc_value,
             management=management,
@@ -1191,7 +1252,9 @@ async def trigger(
         tenant_id=tenant_id,
     )
 
-    root_depth_mm = _resolve_root_depth(species, gdd, crop_context)
+    root_depth_mm = _resolve_root_depth(
+        species, gdd, crop_context, kc, _cycle_day(season_start), now.date() - timedelta(days=1))
+    soil = soil_for_root(soil, root_depth_mm)
     depletion_p = _resolve_depletion_fraction(crop_context)
 
     # The sensor path only reads the balance: the scheduled run steps it once per
@@ -1341,10 +1404,10 @@ async def trigger(
         await _publish_assessment(a.to_zone_ngsi_ld(), tenant_id)
     rollup_entity = rollup.to_ngsi_ld()
     if await _publish_assessment(rollup_entity, tenant_id):
-        await _clear_stale_water_stress(rollup_entity, tenant_id)
+        await _clear_stale_water_stress(rollup_entity, tenant_id, stage_table=stage_table)
     # Preserve the sensor-path derived events + parent aggregation on the rollup.
     await _emit_assessment_side_effects(
-        rollup, tenant_id, now, rollup.phenology_stage or "vegetative"
+        rollup, tenant_id, now, rollup.phenology_stage
     )
     return rollup
 
@@ -1410,7 +1473,7 @@ async def _run_engines(
     # When GDD and the full ordered stage table are available, the current
     # stage is derived from GDD — deterministic regardless of which path
     # (sensor webhook vs scheduled compute) writes the daily-keyed entity.
-    stage_table = stage_table or {}
+    stage_table = {} if stage_table is None else stage_table
     # Only a GDD-derived stage may select a CWSI baseline; without GDD it stays None.
     gdd_stage: str | None = None
     if gdd is not None and stage_table:
@@ -1914,7 +1977,7 @@ async def _run_engines(
     if publish:
         published = await publish_assessment(assessment, tenant_id)
         if published and parcel_stress:
-            await _clear_stale_water_stress(assessment.to_ngsi_ld(), tenant_id)
+            await _clear_stale_water_stress(assessment.to_ngsi_ld(), tenant_id, stage_table=stage_table)
         if published:
             logger.info(
                 "Assessment published: parcel=%s severity=%s action=%s",
@@ -1930,7 +1993,8 @@ async def _run_engines(
     # and emits no derived events for the daily snapshot path. The zonal sensor
     # rollup re-uses this helper so the webhook path keeps emitting them.
     if publish:
-        await _emit_assessment_side_effects(assessment, tenant_id, now, stage_name)
+        await _emit_assessment_side_effects(
+            assessment, tenant_id, now, stage_name if stage_table else None)
 
     return assessment
 
@@ -1939,7 +2003,7 @@ async def _emit_assessment_side_effects(
     assessment: CropHealthAssessment,
     tenant_id: str,
     now: datetime,
-    stage_name: str,
+    stage_name: str | None,
 ) -> None:
     """Platform event-bus publish + parent-parcel composite aggregation.
 
@@ -2585,7 +2649,7 @@ async def _assess_zone(
 
     if gdd is not None and thresholds:
         assessment.phenology_stage = derive_stage_from_gdd(gdd, thresholds)
-    elif phenology:
+    elif phenology and thresholds:
         assessment.phenology_stage = phenology.stage
 
     await _run_engines(
@@ -2601,7 +2665,7 @@ async def _assess_zone(
         crop_context=None,
         variety_name=variety_name,
         gdd=gdd,
-        soil=_zone_soil_model(crop_ctx["soil"], None if whole else zone_soil),
+        soil=_zone_soil_model(crop_ctx["soil"], None if whole else zone_soil, crop_ctx["root_depth_mm"]),
         root_depth_mm=crop_ctx["root_depth_mm"],
         parcel_balance=parcel_balance,
         now=now,
@@ -2734,7 +2798,10 @@ async def compute_assessment(
 
     # Seasonal GDD (authoritative stage source) — uses crop-specific base_temp/upper_cutoff
     thresholds = await parcel_site.get_parcel_stage_table(species, parcel_id, tenant_id)
-    if season_start is None:
+    if not thresholds:
+        # No sourced base temperature for this crop: no degree days and no stage.
+        gdd_data = {}
+    elif season_start is None:
         # No crop cycle in progress (sowing still planned): nothing accumulated.
         gdd_data = {"gdd_total": 0.0}
     else:
@@ -2757,7 +2824,12 @@ async def compute_assessment(
     # Soil + root depth for the water-balance engine (parcel-level).
     from app.services.context_client import get_soil_properties
     soil = await get_soil_properties(parcel_id=parcel_short, tenant_id=tenant_id)
-    root_depth_mm = _resolve_root_depth(species, gdd, None)
+    kc = _low_without_degree_days(await _resolve_crop_kc(
+        species, season_start, gdd_data.get("daily") or {}, thresholds, phenology,
+        parcel_short, tenant_id, now.date()), gdd)
+    root_depth_mm = _resolve_root_depth(
+        species, gdd, None, kc, _cycle_day(season_start), now.date() - timedelta(days=1))
+    soil = soil_for_root(soil, root_depth_mm)
 
     # Crop context (cached 1h): the depletion fraction here, soil suitability below.
     crop_context_obj = _crop_context_for(await context_client.get_crop_context(
@@ -2773,9 +2845,6 @@ async def compute_assessment(
     except RuntimeError as exc:
         logger.warning("compute_assessment: no Redis for %s/%s, no daily balance: %s", tenant_id, parcel_short, exc)
         redis_state = None
-    kc = await _resolve_crop_kc(
-        species, season_start, gdd_data.get("daily") or {}, thresholds, phenology,
-        parcel_short, tenant_id, now.date())
     crop_ctx = {
         "species": species,
         "variety_name": variety_name,
@@ -2787,6 +2856,7 @@ async def compute_assessment(
         "root_depth_mm": root_depth_mm,
         "kc": kc,
         "kc_value": kc.on(now.date() - timedelta(days=1)) if kc.on else None,
+        "gdd_by_day": gdd_data.get("daily") or {},
         "now": now,
         # Rainfed or irrigated: every zone assessment carries it before its severity is computed.
         "irrigation_regime": await parcel_site.parcel_regime(parcel_short, tenant_id),
@@ -2831,7 +2901,7 @@ async def compute_assessment(
     if whole:
         parcel_balance = await _scheduled_balance(
             redis_state, tenant_id, parcel_short, soil, root_depth_mm, depletion_p,
-            kc, now.date(), now_ts,
+            kc, now.date(), now_ts, crop_ctx,
         )
     else:
         zone_balances = await _scheduled_zone_balances(
@@ -2884,7 +2954,8 @@ async def compute_assessment(
         for za in zone_results:
             zone_entity = za.to_zone_ngsi_ld()
             if await _publish_assessment(zone_entity, tenant_id):
-                await _clear_stale_water_stress(zone_entity, tenant_id, zone=True)
+                await _clear_stale_water_stress(
+                    zone_entity, tenant_id, zone=True, stage_table=crop_ctx["thresholds"])
 
     # Irrigation need from the soil water balance (none in a stage that needs no water).
     rollup.crop_requirements = _crop_requirements(rollup)
@@ -2895,13 +2966,26 @@ async def compute_assessment(
 
     rollup_entity = rollup.to_ngsi_ld()
     if await _publish_assessment(rollup_entity, tenant_id):
-        await _clear_stale_water_stress(rollup_entity, tenant_id)
+        await _clear_stale_water_stress(rollup_entity, tenant_id, stage_table=crop_ctx["thresholds"])
     return rollup
+
+
+def _cycle_inputs(crop_ctx: dict, kc: CropKc, today: date) -> dict:
+    """What the balance needs to know of each day of the crop cycle."""
+    season_start = _cycle_day(crop_ctx.get("season_start"))
+    return {
+        "season_start": season_start,
+        "root_on": _root_by_day(
+            crop_ctx["species"], crop_ctx["gdd"], crop_ctx["gdd_by_day"], season_start,
+            today - timedelta(days=1), kc,
+        ),
+        "kc_on": kc.on,
+    }
 
 
 async def _scheduled_balance(
     redis_state, tenant_id: str, parcel_id: str, soil, root_depth_mm: float,
-    depletion_p: float, kc: CropKc, today: date, now_ts: float,
+    depletion_p: float, kc: CropKc, today: date, now_ts: float, crop_ctx: dict,
 ) -> SoilWaterBalanceResult | None:
     """Step the stored balance to yesterday, then correct it with fresh open-field probes.
 
@@ -2919,7 +3003,8 @@ async def _scheduled_balance(
         balance = await advance_daily_balance(
             redis_state, tenant_id, parcel_id,
             soil=soil, root_depth_mm=root_depth_mm, depletion_p=depletion_p,
-            kc_on=kc.on, today=today, fetch=_fetch_daily_water, fetch_irrigation=_fetch_irrigation,
+            **_cycle_inputs(crop_ctx, kc, today), today=today,
+            fetch=_fetch_daily_water, fetch_irrigation=_fetch_irrigation,
         )
     except Exception as exc:  # noqa: BLE001 -- fail-safe: no balance rather than no assessment
         logger.warning("daily_balance: step failed for %s/%s, no balance: %s", tenant_id, parcel_id, exc)
@@ -2961,12 +3046,17 @@ def _zone_eto_daily(weather_daily: list[dict]) -> dict[date, float]:
     return out
 
 
-def _zone_soil_model(soil, zone_soil: dict | None):
-    """The parcel soil with the zone's own FC/WP/Ksat/hydrologic group where given."""
+def _zone_soil_model(soil, zone_soil: dict | None, root_depth_mm: float):
+    """The parcel soil with the zone's own FC/WP/Ksat/hydrologic group where given.
+
+    FC and WP are the zone's root zone's when it has horizons.
+    """
     if not zone_soil:
         return soil
     fc, wp = _zone_soil_values(zone_soil)
     soil = soil_with_overrides(soil, fc, wp)
+    if fc is not None and zone_soil.get("horizons"):
+        soil = soil_for_root(soil.model_copy(update={"horizons": zone_soil["horizons"]}), root_depth_mm)
     update = {}
     ksat = zone_soil.get("ksatSaturated")
     if isinstance(ksat, (int, float)) and not isinstance(ksat, bool) and ksat > 0:
@@ -3026,11 +3116,19 @@ async def _write_weighted_parcel_state(
             min(date.fromisoformat(states[z]["date"]) for z in ids).isoformat(),
             mean({z: float(states[z]["sw_mm"]) for z in ids}),
             root_depth_mm=mean({z: states[z].get("root_depth_mm") for z in ids}),
+            sub_sw_mm=mean({z: states[z].get("sub_sw_mm") for z in ids}),
+            sub_assumed=any(states[z].get("sub_assumed") for z in ids),
+            sw_assumed=any(states[z].get("sw_assumed") for z in ids),
             anchor_date=anchors.pop() if anchored else None,
             anchor_sw_mm=mean({z: states[z].get("anchor_sw_mm") for z in ids}) if anchored else None,
             anchor_root_depth_mm=(
                 mean({z: states[z].get("anchor_root_depth_mm") for z in ids}) if anchored else None
             ),
+            anchor_sub_sw_mm=(
+                mean({z: states[z].get("anchor_sub_sw_mm") for z in ids}) if anchored else None
+            ),
+            anchor_sub_assumed=any(states[z].get("anchor_sub_assumed") for z in ids) if anchored else None,
+            anchor_sw_assumed=any(states[z].get("anchor_sw_assumed") for z in ids) if anchored else None,
             source="zones_weighted",
             **flows,
         )
@@ -3100,9 +3198,10 @@ async def _scheduled_zone_balances(
         eto_daily = _zone_eto_daily(zi.weather_daily) if zi else {}
         # An inherited zone answer carries the parcel's own horizon: not zone soil.
         soil_is_zone_specific = bool(zi and zi.fidelity.get("soil") == "zone_specific")
-        fc, wp = _zone_soil_values(zi.soil) if soil_is_zone_specific else (None, None)
         zone_specific = bool(eto_daily) or soil_is_zone_specific
-        soil = soil_with_overrides(parcel_soil, fc, wp)
+        soil = _zone_soil_model(
+            parcel_soil, zi.soil if soil_is_zone_specific else None, crop_ctx["root_depth_mm"],
+        )
         if kc.on is None:
             stored = await _stored_balance(
                 redis_state, tenant_id, parcel_short, soil, crop_ctx["root_depth_mm"], depletion_p, today,
@@ -3114,10 +3213,11 @@ async def _scheduled_zone_balances(
         try:
             balance = await advance_daily_balance(
                 redis_state, tenant_id, parcel_short,
-                soil=parcel_soil, root_depth_mm=crop_ctx["root_depth_mm"], depletion_p=depletion_p,
-                kc_on=kc.on, today=today, fetch=shared_daily, fetch_irrigation=shared_irrigation,
+                soil=soil, root_depth_mm=crop_ctx["root_depth_mm"], depletion_p=depletion_p,
+                **_cycle_inputs(crop_ctx, kc, today), today=today,
+                fetch=shared_daily, fetch_irrigation=shared_irrigation,
                 zone_id=z.zone_id, zone_version=z.zone_version,
-                eto_daily=eto_daily or None, fc=fc, wp=wp,
+                eto_daily=eto_daily or None,
             )
         except Exception as exc:  # noqa: BLE001 -- fail-safe: no balance for this zone
             logger.warning(
@@ -3361,6 +3461,10 @@ _SEASON_MIN_COVERAGE = 0.9
 _DEFAULT_UPPER_CUTOFF = 30.0
 # weather-api fills missing days from Open-Meteo with a 25 s budget.
 _DAILY_TIMEOUT_S = 40.0
+# httpx and the SDK limit each phase, not the request. Both inputs of the balance are read under its
+# lock, so together they stay well below BALANCE_LOCK_TTL_S.
+_DAILY_DEADLINE_S = 60.0
+_IRRIGATION_DEADLINE_S = 30.0
 
 
 def _utc_today() -> date:
@@ -3503,7 +3607,7 @@ async def _fetch_daily_water(
     }
     short = parcel_id.split(":")[-1]
     try:
-        async with httpx.AsyncClient(timeout=_DAILY_TIMEOUT_S) as client:
+        async with asyncio.timeout(_DAILY_DEADLINE_S), httpx.AsyncClient(timeout=_DAILY_TIMEOUT_S) as client:
             resp = await client.get(
                 f"{settings.weather_daily_url}/api/weather/parcel/{short}/daily",
                 params=params,
@@ -3575,17 +3679,18 @@ async def _fetch_irrigation(
     )
     ops: list[dict] = []
     try:
-        offset = 0
-        while True:
-            page = await client.query_entities(
-                type="AgriParcelOperation", q=q, limit=_IRRIGATION_PAGE,
-                offset=offset, options="keyValues",
-            )
-            page = page or []
-            ops.extend(o for o in page if isinstance(o, dict))
-            if len(page) < _IRRIGATION_PAGE:
-                break
-            offset += _IRRIGATION_PAGE
+        async with asyncio.timeout(_IRRIGATION_DEADLINE_S):
+            offset = 0
+            while True:
+                page = await client.query_entities(
+                    type="AgriParcelOperation", q=q, limit=_IRRIGATION_PAGE,
+                    offset=offset, options="keyValues",
+                )
+                page = page or []
+                ops.extend(o for o in page if isinstance(o, dict))
+                if len(page) < _IRRIGATION_PAGE:
+                    break
+                offset += _IRRIGATION_PAGE
     except Exception as exc:  # noqa: BLE001 — the balance keeps its previous state on any failure
         logger.warning("_fetch_irrigation: failed for tenant %s parcel=%s — no irrigation data: %s",
                        tenant_id, parcel_id, exc)

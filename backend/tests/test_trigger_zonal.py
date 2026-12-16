@@ -19,6 +19,9 @@ _Z1 = {"type": "Polygon", "coordinates": [[[10, 0], [10, 10], [20, 10], [20, 0],
 
 
 class _Redis:
+    async def get_legacy_balance_state(self, *a, **k):
+        return None
+
     async def get_balance_state(self, *a, **k):
         return None
 
@@ -47,7 +50,9 @@ def _patch_trigger(monkeypatch, *, zones, device_coords):
         return {"rh_pct": 55.0}
 
     async def _soil(*a, **k):
-        return types.SimpleNamespace(has_data=False)
+        from app.schemas import SoilProperties
+
+        return SoilProperties()
 
     async def _geom(*a, **k):
         return _Z0
@@ -255,3 +260,25 @@ async def test_a_parcel_whose_crop_cannot_be_read_is_not_assessed_by_its_sensors
 
     assert await _trigger() is None
     assert (calls, published) == ([], [])
+
+
+@pytest.mark.asyncio
+async def test_zonal_publish_says_the_stage_table_was_not_read(monkeypatch):
+    from app.schemas import StageTable
+
+    _patch_trigger(monkeypatch, zones=[Zone("z0", _Z0, urn="urn:ngsi-ld:AgriManagementZone:t:p1:z0"),
+                Zone("z1", _Z1, urn="urn:ngsi-ld:AgriManagementZone:t:p1:z1")], device_coords=(5, 5))
+    cleared = []
+
+    async def unread(*a, **k):
+        return StageTable(unread=True)
+
+    async def clear(entity, tenant_id, *, zone=False, stage_table=None):
+        cleared.append(stage_table.unread)
+
+    monkeypatch.setattr(pipeline.context_client, "get_phenology_stages", unread)
+    monkeypatch.setattr(pipeline, "_clear_stale_water_stress", clear)
+    await pipeline.trigger(
+        entity_id="urn:ngsi-ld:DeviceMeasurement:d1", metric_type=MetricType.LEAF_TEMPERATURE.value,
+        redis_state=_Redis(), parcel_id="p1", tenant_id="t")
+    assert cleared == [True]

@@ -159,7 +159,7 @@ async def test_zone_without_state_seeds_from_parcel(caplog):
 
     with caplog.at_level("INFO"):
         res = await advance_daily_balance(
-            redis, TENANT, PARCEL, soil=SOIL, root_depth_mm=ROOT, depletion_p=0.5, kc_on=lambda day: 1.0,
+            redis, TENANT, PARCEL, soil=SOIL, root_depth_mm=ROOT, root_on=lambda day: ROOT, depletion_p=0.5, kc_on=lambda day: 1.0,
             today=TODAY, fetch=fetch, zone_id="high", zone_version="run1",
         )
     assert res.sw_mm == pytest.approx(80.0, abs=0.5)  # from the parcel's 80, no spin-up
@@ -175,7 +175,7 @@ async def test_zone_version_change_seeds_from_parcel(caplog):
                                   root_depth_mm=ROOT)
     with caplog.at_level("INFO"):
         res = await advance_daily_balance(
-            redis, TENANT, PARCEL, soil=SOIL, root_depth_mm=ROOT, depletion_p=0.5, kc_on=lambda day: 1.0,
+            redis, TENANT, PARCEL, soil=SOIL, root_depth_mm=ROOT, root_on=lambda day: ROOT, depletion_p=0.5, kc_on=lambda day: 1.0,
             today=TODAY, fetch=_fetch, zone_id="high", zone_version="run1",
         )
     assert res.sw_mm > 50.0

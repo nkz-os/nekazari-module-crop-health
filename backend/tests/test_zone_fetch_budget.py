@@ -135,7 +135,8 @@ async def test_one_failing_fetch_does_not_sink_the_others():
 
 def _soil_ctx():
     return {"phenology": None, "soil": SoilProperties(field_capacity=0.27, wilting_point=0.12),
-            "root_depth_mm": 600.0, "now": NOW, "kc": CropKc(lambda day: 0.85)}
+            "root_depth_mm": 600.0, "now": NOW, "kc": CropKc(lambda day: 0.85),
+            "species": "OLVEU", "gdd": None, "gdd_by_day": {}, "season_start": None}
 
 
 class _Redis:
@@ -144,6 +145,9 @@ class _Redis:
 
     async def get_balance_state(self, tenant_id, parcel_id, zone_id=None):
         return self.store.get((zone_id,))
+
+    async def get_legacy_balance_state(self, tenant_id, parcel_id, zone_id=None):
+        return None
 
     async def set_balance_state(self, tenant_id, parcel_id, day, sw_mm, zone_id=None, **extras):
         self.store[(zone_id,)] = {"date": day, "sw_mm": sw_mm, **{k: v for k, v in extras.items() if v is not None}}
@@ -329,7 +333,7 @@ async def test_no_cache_without_a_zone_version(monkeypatch):
     out = await context_client.get_zone_soil("urn:p", "acme", [_z(ver=None)], parcel_short="p1")
     assert "z1" in out and cache.gets == [] and cache.sets == []
     await context_client.get_zone_soil("urn:p", "acme", [_z(ver="v1")], parcel_short="p1")
-    assert len(cache.gets) == 1 and len(cache.sets) == 1
+    assert len(cache.gets) == len(cache.sets) == 3  # one per soil layer
 
 
 def test_a_lone_zone_fc_or_wp_falls_back_to_the_parcel_pair():
@@ -337,7 +341,7 @@ def test_a_lone_zone_fc_or_wp_falls_back_to_the_parcel_pair():
     assert pipeline._zone_soil_values({"wiltingPoint": 0.2}) == (None, None)
     assert pipeline._zone_soil_values({"fieldCapacity": 0.4, "wiltingPoint": 0.2}) == (0.4, 0.2)
     parcel = SoilProperties(field_capacity=0.27, wilting_point=0.12)
-    model = pipeline._zone_soil_model(parcel, {"fieldCapacity": 0.1})
+    model = pipeline._zone_soil_model(parcel, {"fieldCapacity": 0.1}, 300.0)
     assert (model.field_capacity, model.wilting_point) == (0.27, 0.12)
 
 

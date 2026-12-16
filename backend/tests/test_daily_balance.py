@@ -37,6 +37,9 @@ class FakeRedis:
             raise StoreError("down")
         return self.state
 
+    async def get_legacy_balance_state(self, tenant_id, parcel_id):
+        return None
+
     async def set_balance_state(self, tenant_id, parcel_id, day, sw_mm, **extras):
         self.saved.append((day, sw_mm))
         self.flows.append((extras.get("precip_mm"), extras.get("etc_mm")))
@@ -88,7 +91,7 @@ def make_irrigation(data=None, result="ok"):
 
 async def advance(redis, fetch, fetch_irrigation=None, today=TODAY):
     return await advance_daily_balance(
-        redis, TENANT, PARCEL, soil=SOIL, root_depth_mm=ROOT, depletion_p=P,
+        redis, TENANT, PARCEL, soil=SOIL, root_depth_mm=ROOT, root_on=lambda day: ROOT, depletion_p=P,
         kc_on=lambda day: 1.0, today=today, fetch=fetch, fetch_irrigation=fetch_irrigation,
     )
 
@@ -104,12 +107,12 @@ def test_step_day_et_uses_kc():
 
 
 @pytest.mark.asyncio
-async def test_spinup_steps_30_days_when_no_state():
+async def test_rebuild_steps_90_days_when_no_state():
     redis, fetch = FakeRedis(), make_fetch()
     res = await advance(redis, fetch)
-    assert fetch.calls == [(date(2026, 9, 24), date(2026, 10, 23))]
+    assert fetch.calls == [(date(2026, 7, 26), date(2026, 10, 23))]
     assert redis.saved[-1][0] == "2026-10-23"
-    assert res is not None and res.soil_moisture_confidence != "low"
+    assert res is not None and res.soil_moisture_confidence == "low"  # half was assumed, and no rain filled it
     assert redis.locked == [(f"swd-lock:{TENANT}:{PARCEL}", 120)]
     assert redis.unlocked == [f"swd-lock:{TENANT}:{PARCEL}"]
 
@@ -233,7 +236,7 @@ async def test_stale_state_with_fetch_failure_returns_none():
 @pytest.mark.asyncio
 async def test_stale_state_with_first_day_missing_returns_none():
     redis = FakeRedis(state={"date": "2026-09-01", "sw_mm": 50.0})
-    assert await advance(redis, make_fetch({"2026-09-24": (None, 3.0)})) is None
+    assert await advance(redis, make_fetch({"2026-07-26": (None, 3.0)})) is None
     assert redis.saved == []
 
 

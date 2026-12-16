@@ -52,6 +52,24 @@ describe('CropStatusSnapshotView', () => {
   });
 });
 
+describe('CropStatusSnapshotView stage', () => {
+  const view = (extra: Record<string, unknown>) => renderToStaticMarkup(
+    <CropStatusSnapshotView
+      assessment={{ parcelId: 'p1', overallSeverity: 'LOW', ...extra } as never}
+      cropCtx={{ phenology: { stage: 'flowering', stage_gdd_min: 0, stage_gdd_max: 100 }, season: { gdd_accumulated: 50 } } as never}
+      nextJob={null} surprise={null} freshness="fresh"
+    />,
+  );
+  it('shows the assessed stage', () => {
+    expect(view({ phenologyStage: 'emergence' })).toContain('phenology.stage.emergence');
+  });
+  it('shows none when the assessment has none, whatever the crop context says', () => {
+    const h = view({});
+    expect(h).not.toContain('flowering');
+    expect(h).not.toContain('GDD');
+  });
+});
+
 describe('water stress indicator', () => {
   const lvl = (extra: Record<string, unknown>) => render({ assessment: { ...(assessment as object), waterStressLevel: undefined, ...extra } });
   it('shows the phrase of the resolved level', () => {

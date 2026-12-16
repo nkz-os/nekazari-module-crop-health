@@ -361,8 +361,20 @@ class RedisState:
     @staticmethod
     def balance_key(tenant_id: str, parcel_id: str, zone_id: str | None = None) -> str:
         """Key of the daily balance state: the parcel's, or one zone's when ``zone_id``."""
+        base = f"swd2:{tenant_id}:{parcel_id}"
+        return f"{base}:{zone_id}" if zone_id else base
+
+    @staticmethod
+    def legacy_balance_key(tenant_id: str, parcel_id: str, zone_id: str | None = None) -> str:
+        """Key of the state saved before the subsoil was tracked; read once, never written."""
         base = f"swd:{tenant_id}:{parcel_id}"
         return f"{base}:{zone_id}" if zone_id else base
+
+    async def get_legacy_balance_state(
+        self, tenant_id: str, parcel_id: str, zone_id: str | None = None
+    ) -> dict | None:
+        """The balance state of the previous format; raises StoreError like get_json."""
+        return await self.get_json(self.legacy_balance_key(tenant_id, parcel_id, zone_id))
 
     async def get_balance_state(
         self, tenant_id: str, parcel_id: str, zone_id: str | None = None
@@ -387,6 +399,12 @@ class RedisState:
         zone_id: str | None = None,
         zone_version: str | None = None,
         source: str | None = None,
+        sub_sw_mm: float | None = None,
+        sub_assumed: bool | None = None,
+        sw_assumed: bool | None = None,
+        anchor_sub_sw_mm: float | None = None,
+        anchor_sub_assumed: bool | None = None,
+        anchor_sw_assumed: bool | None = None,
     ) -> bool:
         """Store the soil water (mm) at the end of ``day``; TTL 40 days.
 
@@ -394,7 +412,9 @@ class RedisState:
         ``source`` marks a parcel state derived from the zones.
 
         The day's flows, the root depth the water refers to and the replay anchor
-        (water at the end of an older day) are stored when given.
+        (water at the end of an older day) are stored when given. ``sub_sw_mm`` is
+        the water below the roots; the ``*_assumed`` flags say that it, or the part
+        of it the roots reached, comes from an assumption and not from the rain.
         """
         value: dict = {"date": day, "sw_mm": sw_mm}
         extras = {
@@ -408,6 +428,12 @@ class RedisState:
             "anchor_root_depth_mm": anchor_root_depth_mm,
             "zone_version": zone_version,
             "source": source,
+            "sub_sw_mm": sub_sw_mm,
+            "sub_assumed": sub_assumed,
+            "sw_assumed": sw_assumed,
+            "anchor_sub_sw_mm": anchor_sub_sw_mm,
+            "anchor_sub_assumed": anchor_sub_assumed,
+            "anchor_sw_assumed": anchor_sw_assumed,
         }
         value.update({k: v for k, v in extras.items() if v is not None})
         return await self.set_json(self.balance_key(tenant_id, parcel_id, zone_id), value, 40 * 86400)

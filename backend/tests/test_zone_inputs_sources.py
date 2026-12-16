@@ -100,7 +100,7 @@ async def test_cache_second_call_skips_endpoint(monkeypatch):
     zones = [_z()]
     a = await context_client.get_zone_soil("urn:p", "acme", zones, parcel_short="p1")
     b = await context_client.get_zone_soil("urn:p", "acme", zones, parcel_short="p1")
-    assert len(calls) == 1
+    assert [c[1]["depth"] for c in calls] == ["0-30", "30-60", "60-100"]
     assert a["z1"]["horizon"]["fieldCapacity"] == 0.34 == b["z1"]["horizon"]["fieldCapacity"]
 
 

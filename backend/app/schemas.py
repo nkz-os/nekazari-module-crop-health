@@ -18,6 +18,7 @@ from pydantic import (
     ValidationError, field_validator, model_validator,
 )
 
+from app.engines.root_zone import SoilHorizon
 from app.engines.water_stress_level import WaterStressIndicator
 
 logger = logging.getLogger(__name__)
@@ -348,6 +349,11 @@ class SoilProperties(BaseModel):
     # True only when BOTH field capacity and wilting point were read from the Soil
     # module as finite numbers (fc > wp); False when any value is a default.
     hydraulics_from_soil: bool = False
+    # The soil module's horizons with usable field capacity and wilting point; empty when
+    # the soil came from a single value. ``soil_for_root`` reads FC and WP from them.
+    horizons: tuple[SoilHorizon, ...] = ()
+    # False when the roots reach a depth the horizons do not describe.
+    root_zone_complete: bool = True
 
 
 @dataclass(frozen=True)
@@ -1117,6 +1123,7 @@ class StageTable(BaseModel):
     stage_bbch: {stage_name: (bbch_from, bbch_to)} when the source declares it.
     model / calibration / validation / sources / origin: provenance of the
         table, present only for the cereal calendar (None otherwise).
+    unread: the table could not be read; the crop may have one.
     """
     stages: dict[str, tuple[float, float]] = Field(default_factory=dict)
     base_temp: float = 10.0
@@ -1128,3 +1135,8 @@ class StageTable(BaseModel):
     validation: dict | None = None
     sources: list[dict] | None = None
     origin: str | None = None
+    unread: bool = False
+
+    def __bool__(self) -> bool:
+        """False without stages: the crop has no sourced table, so no degree days and no stage."""
+        return bool(self.stages)

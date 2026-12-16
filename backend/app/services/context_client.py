@@ -1357,17 +1357,42 @@ async def _zonal_call(
     return out
 
 
+# Down to the 800 mm the roots reach.
+ZONE_SOIL_LAYERS_CM = ((0, 30), (30, 60), (60, 100))
+
+
 async def get_zone_soil(
     parcel_id: str, tenant_id: str, zones: list, parcel_short: str | None = None,
 ) -> dict[str, dict]:
-    """Per-zone soil horizon from the soil module (0-60 cm); ``{}`` when unavailable."""
+    """Per-zone soil from the soil module, by layers; ``{}`` when unavailable.
+
+    Each entry is the surface layer's answer plus ``horizons``: the layers that are the
+    zone's own. A zone missing the answer of any layer is left out, so a failed request
+    never mixes a partial profile into its water balance.
+    """
     if not zones:
         return {}
     url = f"{get_settings().soil_module_url.rstrip('/')}/v1/soil/zonal"
-    return await _zonal_call(
-        "soil", url, parcel_id, tenant_id, zones,
-        {"parcel_id": parcel_id, "depth": "0-60"}, parcel_short,
-    )
+    layers: list[dict[str, dict]] = []
+    for top, bottom in ZONE_SOIL_LAYERS_CM:
+        depth = f"{top}-{bottom}"
+        answer = await _zonal_call(
+            f"soil:{depth}", url, parcel_id, tenant_id, zones,
+            {"parcel_id": parcel_id, "depth": depth}, parcel_short,
+        )
+        if not answer:
+            return {}
+        layers.append(answer)
+    out = {}
+    for zone_id, surface in layers[0].items():
+        if any(zone_id not in layer for layer in layers):
+            continue
+        out[zone_id] = {**surface, "horizons": [
+            {**(layer[zone_id].get("horizon") or {}), "depthFrom": top, "depthTo": bottom}
+            for (top, bottom), layer in zip(ZONE_SOIL_LAYERS_CM, layers, strict=True)
+            if layer[zone_id].get("fidelity") == "zone_specific"
+        ]}
+    return out
 
 
 async def get_zone_twi(

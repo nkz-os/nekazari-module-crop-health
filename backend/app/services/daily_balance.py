@@ -324,8 +324,6 @@ async def advance_daily_balance(
     zone_id: str | None = None,
     zone_version: str | None = None,
     eto_daily: dict[date, float] | None = None,
-    fc: float | None = None,
-    wp: float | None = None,
     season_start: date | None = None,
 ) -> SoilWaterBalanceResult | None:
     """Replay the stored balance from its anchor up to yesterday; None when nothing trustworthy exists.
@@ -336,12 +334,11 @@ async def advance_daily_balance(
 
     ``fetch_irrigation=None`` means no irrigation source (every day 0 mm).
 
-    With ``zone_id`` the state is the zone's own. ``eto_daily`` replaces the
-    parcel ET0 on the days it has, ``fc``/``wp`` the soil's; rain, irrigation, Kc
-    and root depth stay the parcel's. A stored ``zone_version`` different from
+    With ``zone_id`` the state is the zone's own and ``soil`` the zone's. ``eto_daily``
+    replaces the parcel ET0 on the days it has; rain, irrigation, Kc and root depth
+    stay the parcel's. A stored ``zone_version`` different from
     ``zone_version`` (the zone changed) restarts from the parcel's state.
     """
-    soil = soil_with_overrides(soil, fc, wp)
     zkw = _zone_kwargs(zone_id)
     key = _lock_key(tenant_id, parcel_id, zone_id)
     acquired = await redis_state.try_lock(key, BALANCE_LOCK_TTL_S)

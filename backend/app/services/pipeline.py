@@ -2639,7 +2639,7 @@ async def _assess_zone(
         crop_context=None,
         variety_name=variety_name,
         gdd=gdd,
-        soil=_zone_soil_model(crop_ctx["soil"], None if whole else zone_soil),
+        soil=_zone_soil_model(crop_ctx["soil"], None if whole else zone_soil, crop_ctx["root_depth_mm"]),
         root_depth_mm=crop_ctx["root_depth_mm"],
         parcel_balance=parcel_balance,
         now=now,
@@ -3014,12 +3014,17 @@ def _zone_eto_daily(weather_daily: list[dict]) -> dict[date, float]:
     return out
 
 
-def _zone_soil_model(soil, zone_soil: dict | None):
-    """The parcel soil with the zone's own FC/WP/Ksat/hydrologic group where given."""
+def _zone_soil_model(soil, zone_soil: dict | None, root_depth_mm: float):
+    """The parcel soil with the zone's own FC/WP/Ksat/hydrologic group where given.
+
+    FC and WP are the zone's root zone's when it has horizons.
+    """
     if not zone_soil:
         return soil
     fc, wp = _zone_soil_values(zone_soil)
     soil = soil_with_overrides(soil, fc, wp)
+    if fc is not None and zone_soil.get("horizons"):
+        soil = soil_for_root(soil.model_copy(update={"horizons": zone_soil["horizons"]}), root_depth_mm)
     update = {}
     ksat = zone_soil.get("ksatSaturated")
     if isinstance(ksat, (int, float)) and not isinstance(ksat, bool) and ksat > 0:
@@ -3161,9 +3166,10 @@ async def _scheduled_zone_balances(
         eto_daily = _zone_eto_daily(zi.weather_daily) if zi else {}
         # An inherited zone answer carries the parcel's own horizon: not zone soil.
         soil_is_zone_specific = bool(zi and zi.fidelity.get("soil") == "zone_specific")
-        fc, wp = _zone_soil_values(zi.soil) if soil_is_zone_specific else (None, None)
         zone_specific = bool(eto_daily) or soil_is_zone_specific
-        soil = soil_with_overrides(parcel_soil, fc, wp)
+        soil = _zone_soil_model(
+            parcel_soil, zi.soil if soil_is_zone_specific else None, crop_ctx["root_depth_mm"],
+        )
         if kc.on is None:
             stored = await _stored_balance(
                 redis_state, tenant_id, parcel_short, soil, crop_ctx["root_depth_mm"], depletion_p, today,
@@ -3175,11 +3181,11 @@ async def _scheduled_zone_balances(
         try:
             balance = await advance_daily_balance(
                 redis_state, tenant_id, parcel_short,
-                soil=parcel_soil, root_depth_mm=crop_ctx["root_depth_mm"], depletion_p=depletion_p,
+                soil=soil, root_depth_mm=crop_ctx["root_depth_mm"], depletion_p=depletion_p,
                 kc_on=kc.on, **_cycle_inputs(crop_ctx, today), today=today,
                 fetch=shared_daily, fetch_irrigation=shared_irrigation,
                 zone_id=z.zone_id, zone_version=z.zone_version,
-                eto_daily=eto_daily or None, fc=fc, wp=wp,
+                eto_daily=eto_daily or None,
             )
         except Exception as exc:  # noqa: BLE001 -- fail-safe: no balance for this zone
             logger.warning(

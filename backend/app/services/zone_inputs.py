@@ -11,6 +11,7 @@ import logging
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 
+from app.engines.root_zone import parse_horizons
 from app.services.terrain_meteo import cross_daily
 from app.services.zonation import (
     Zone,
@@ -69,6 +70,7 @@ def _soil_from_zone(entry: dict | None) -> dict | None:
         return None
     out = {k: horizon.get(k) for k in _SOIL_KEYS}
     out["provider"] = entry.get("provider")
+    out["horizons"] = parse_horizons(entry.get("horizons"))
     return out
 
 

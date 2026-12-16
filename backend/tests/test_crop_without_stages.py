@@ -7,6 +7,8 @@ from app.schemas import StageTable
 from app.services import context_client, pipeline, weekly_report
 from app.services.crop_kc import CropKc, crop_kc
 from tests.test_pipeline_under_panel_stress import STATE, FakeRedis, _entity, _setup, _trigger
+from tests.test_scheduled_daily_balance import TENANT, URN, YDAY, _rollup_entity, _setup_scheduled
+from tests.test_scheduled_daily_balance import FakeRedis as ScheduledRedis
 
 SOWING = date(2026, 12, 1)
 CURVE = {"available": True, "perennial": False, "confidence": "low", "kcBeforeSowing": 0.4, "thermal": None,
@@ -56,14 +58,19 @@ async def _sensor_run(monkeypatch, table, gdd):
     monkeypatch.setattr(context_client, "read_current_crop", crop)
     monkeypatch.setattr(context_client, "get_phenology_stages", stages)
     monkeypatch.setattr(pipeline, "_fetch_gdd", season)
+
+    async def emit(assessment, tenant_id, now, stage_name):
+        published["event_stage"] = stage_name
+
+    monkeypatch.setattr(pipeline, "_emit_assessment_side_effects", emit)
     await _trigger(FakeRedis(state=dict(STATE)))
-    return _entity(published), {a for _, a in published["deletes"]}, asked
+    return _entity(published), {a for _, a in published["deletes"]}, asked, published["event_stage"]
 
 
 @pytest.mark.asyncio
 async def test_neither_degree_days_nor_stage_are_published_and_the_old_ones_go(monkeypatch):
-    entity, deleted, asked = await _sensor_run(monkeypatch, StageTable(), {"gdd_total": 50.0, "daily": {}})
-    assert not asked
+    entity, deleted, asked, event_stage = await _sensor_run(monkeypatch, StageTable(), {"gdd_total": 50.0, "daily": {}})
+    assert not asked and event_stage is None
     assert not set(pipeline._STAGE_ATTRS) & set(entity)
     assert set(pipeline._STAGE_ATTRS) <= deleted
 
@@ -71,9 +78,36 @@ async def test_neither_degree_days_nor_stage_are_published_and_the_old_ones_go(m
 @pytest.mark.asyncio
 async def test_a_sourced_table_keeps_both(monkeypatch):
     table = StageTable(stages={"emergence": (0.0, 90.0), "vegetative": (90.0, 520.0)}, base_temp=4.0)
-    entity, deleted, _ = await _sensor_run(monkeypatch, table, {"gdd_total": 50.0, "daily": {}})
+    entity, deleted, _, event_stage = await _sensor_run(monkeypatch, table, {"gdd_total": 50.0, "daily": {}})
     assert entity["gddAccumulated"]["value"] == 50.0 and entity["phenologyStage"]["value"] == "emergence"
-    assert not set(pipeline._STAGE_ATTRS) & deleted
+    assert event_stage and not set(pipeline._STAGE_ATTRS) & deleted
+
+
+@pytest.mark.asyncio
+async def test_the_scheduled_run_neither_asks_nor_publishes_them_and_the_root_follows_the_date(monkeypatch):
+    redis = ScheduledRedis()
+    published, _ = _setup_scheduled(monkeypatch, redis)
+
+    async def crop(parcel_id, tenant_id):
+        return context_client.CurrentCrop(
+            species="VICSA", variety=None, season_start=(YDAY - timedelta(days=49)).isoformat(), lifecycle="annual")
+
+    async def stages(*a, **k):
+        return StageTable()
+
+    async def season(*a, **k):
+        raise AssertionError("no degree days without a sourced base temperature")
+
+    async def kc(*a, **k):
+        return CropKc(lambda day: 0.4, full_day=100.0)
+
+    monkeypatch.setattr(context_client, "read_current_crop", crop)
+    monkeypatch.setattr(context_client, "get_phenology_stages", stages)
+    monkeypatch.setattr(pipeline, "_fetch_gdd", season)
+    monkeypatch.setattr(pipeline, "_resolve_crop_kc", kc)
+    await pipeline.compute_assessment(URN, TENANT)
+    assert not set(pipeline._STAGE_ATTRS) & set(_rollup_entity(published))
+    assert redis.state["root_depth_mm"] == pytest.approx(150.0 + 650.0 / 2)
 
 
 @pytest.mark.asyncio

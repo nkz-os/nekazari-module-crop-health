@@ -2,6 +2,7 @@
 import pytest
 
 from app.api import phenology, setup
+from app.schemas import StageTable
 from app.services import context_client, pipeline
 from tests.test_pipeline_under_panel_stress import PARCEL, FakeRedis, _setup, _trigger, soil_reading
 from tests.test_scheduled_daily_balance import URN, _setup_scheduled
@@ -86,11 +87,16 @@ def _gdd_recorder(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_both_paths_accumulate_gdd_from_the_cycle_start(monkeypatch):
+    async def stages(*a, **k):
+        return StageTable(stages={"emergence": (0.0, 90.0)})
+
     _setup_scheduled(monkeypatch, FakeRedis())
+    monkeypatch.setattr(context_client, "get_phenology_stages", stages)
     _current(monkeypatch, season_start="2026-11-10")
     seen = _gdd_recorder(monkeypatch)
     await pipeline.compute_assessment(URN, "tenant-a")
     _setup(monkeypatch)
+    monkeypatch.setattr(context_client, "get_phenology_stages", stages)
     _current(monkeypatch, season_start="2026-11-10")
     seen_sensor = _gdd_recorder(monkeypatch)
     await _trigger(FakeRedis(readings={"soilMoisture": [soil_reading(15.0)]}))

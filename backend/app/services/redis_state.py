@@ -11,6 +11,7 @@ on every write to prevent memory leaks.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import math
@@ -29,6 +30,10 @@ PARCEL_READING_TTL_S = 7200
 SHADE_TTL_S = 3 * 86400
 # Readings stamped further ahead than this are gateway clock skew, not data.
 MAX_FUTURE_SKEW_S = 300.0
+# A frozen Redis accepts and never answers: no command may wait for it forever.
+SOCKET_TIMEOUT_S = 5.0
+# Below the shortest probe timeout on /health (1 s): a frozen Redis must not restart the pod.
+PING_TIMEOUT_S = 0.5
 
 
 @dataclass(frozen=True)
@@ -54,18 +59,23 @@ class RedisState:
 
     @classmethod
     async def create(cls) -> "RedisState":
-        """Factory: connect to Redis using configured URL."""
+        """Client for the configured URL. It connects again on every command, so a Redis that is
+        down now is used as soon as it answers: a failed ping is only logged."""
         settings = get_settings()
         client = aioredis.from_url(
             settings.redis_url,
             password=settings.redis_password or None,
             decode_responses=True,
             socket_connect_timeout=5,
+            socket_timeout=SOCKET_TIMEOUT_S,
         )
-        # Test connection
-        await client.ping()
-        logger.info("Redis connected: %s", settings.redis_url)
-        return cls(client=client)
+        state = cls(client=client)
+        health = await state.health_check()
+        if health["redis"] == "connected":
+            logger.info("Redis connected: %s", settings.redis_url)
+        else:
+            logger.error("Redis not reachable yet, used as soon as it answers: %s", health.get("detail"))
+        return state
 
     async def close(self) -> None:
         if self._client:
@@ -482,7 +492,7 @@ class RedisState:
         if self._client is None:
             return {"redis": "not_connected"}
         try:
-            await self._client.ping()
+            await asyncio.wait_for(self._client.ping(), PING_TIMEOUT_S)
             return {"redis": "connected"}
         except Exception as exc:
-            return {"redis": "error", "detail": str(exc)}
+            return {"redis": "error", "detail": str(exc) or type(exc).__name__}

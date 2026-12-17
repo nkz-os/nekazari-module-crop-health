@@ -53,13 +53,7 @@ async def lifespan(app: FastAPI):
     # Prediction log: logs CRITICAL when no database URL is set; the service runs on
     get_prediction_log()
 
-    # Connect Redis
-    try:
-        _redis_state = await RedisState.create()
-        logger.info("Redis sliding window ready (prefix=%s)", settings.redis_key_prefix)
-    except Exception as exc:
-        logger.error("Redis connection failed: %s — module will operate without temporal state", exc)
-        _redis_state = RedisState()  # degraded mode — no client
+    _redis_state = await RedisState.create()
 
     yield
 

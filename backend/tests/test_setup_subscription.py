@@ -4,6 +4,15 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
+from app.config import get_settings
+from app.services import subscriptions
+
+
+@pytest.fixture(autouse=True)
+def fresh_registrar(monkeypatch):
+    monkeypatch.setattr(subscriptions, "_registrar", None)
+    monkeypatch.setattr(get_settings(), "internal_service_secret", "s3cr3t")
+
 
 @pytest.mark.asyncio
 async def test_activate_ensures_subscription_for_tenant():
@@ -13,7 +22,7 @@ async def test_activate_ensures_subscription_for_tenant():
 
     with patch.object(setup, "INTERNAL_SECRET", "s3cr3t"), \
          patch("app.api.setup.ModuleActivation") as MA, \
-         patch("app.api.setup.SubscriptionRegistrar") as SR:
+         patch("app.services.subscriptions.SubscriptionRegistrar") as SR:
         MA.return_value.ensure_entities = AsyncMock(
             return_value={"created": 0, "skipped": 2, "errors": [], "entity_ids": []})
         MA.return_value.close = AsyncMock()
@@ -42,7 +51,7 @@ async def test_activate_emits_derived_tokens_when_flag_on(monkeypatch):
     monkeypatch.setenv("NKZ_NOTIFY_DERIVED_TOKENS", "true")
     with patch.object(setup, "INTERNAL_SECRET", "s3cr3t"), \
          patch("app.api.setup.ModuleActivation") as MA, \
-         patch("app.api.setup.SubscriptionRegistrar") as SR:
+         patch("app.services.subscriptions.SubscriptionRegistrar") as SR:
         MA.return_value.ensure_entities = AsyncMock(
             return_value={"created": 0, "skipped": 2, "errors": [], "entity_ids": []})
         MA.return_value.close = AsyncMock()
@@ -63,7 +72,7 @@ async def test_teardown_is_accepted_and_sets_nothing_up():
 
     with patch.object(setup, "INTERNAL_SECRET", "s3cr3t"), \
          patch("app.api.setup.ModuleActivation") as MA, \
-         patch("app.api.setup.SubscriptionRegistrar") as SR:
+         patch("app.services.subscriptions.SubscriptionRegistrar") as SR:
         body = setup.SetupParcelRequest(parcel_id="Parcela-4", tenant_id="t-1", action="teardown")
         req = type("R", (), {"headers": {"X-Internal-Service-Secret": "s3cr3t"}, "client": None})()
         result = await setup.setup_parcel(req, body)  # type: ignore[arg-type]

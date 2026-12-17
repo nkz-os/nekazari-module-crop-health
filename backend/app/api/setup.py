@@ -14,11 +14,9 @@ from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel
 
 from nkz_platform_sdk.activation import ModuleActivation
-from nkz_platform_sdk.notify_auth import derived_tokens_from_env
-from nkz_platform_sdk.subscriptions import SubscriptionRegistrar
 
 from app.config import get_settings
-from app.services import context_client, weekly_report
+from app.services import context_client, subscriptions, weekly_report
 from app.services import phenology_dates
 from app.services.pipeline import compute_assessment
 from app.services.work_alerts import emit_work_alerts
@@ -83,20 +81,9 @@ async def setup_parcel(request: Request, body: SetupParcelRequest):
             detail=f"Orion-LD entity creation failed: {result['errors'][:3]}",
         )
 
-    settings = get_settings()
-    notification_url = f"{settings.self_url}{settings.api_prefix}/webhooks/fiware-sensors"
-    registrar = SubscriptionRegistrar(
-        orion_url=settings.orion_ld_url,
-        notification_url=notification_url,
-        subscriptions=[{"type": "DeviceMeasurement", "throttling": None}],
-        module_name="crop-health",
-        context_url=settings.orion_ld_context,
-        # The registrar owns the receiver auth header: the master secret (legacy) or,
-        # with NKZ_NOTIFY_DERIVED_TOKENS on, a token bound to the tenant and this
-        # receiver so the broker never stores the master.
-        internal_secret=INTERNAL_SECRET or None,
-        derived_tokens=bool(INTERNAL_SECRET) and derived_tokens_from_env(),
-    )
+    registrar = subscriptions.get_registrar()
+    if registrar is None:
+        raise HTTPException(status_code=503, detail="INTERNAL_SERVICE_SECRET not set")
     sub_result = await registrar.ensure_all([body.tenant_id])
     logger.info(
         "setup-parcel subscription ensure tenant=%s: created=%d skipped=%d errors=%d",

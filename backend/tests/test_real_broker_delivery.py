@@ -1,7 +1,6 @@
 """Shapes the real Orion-LD sends and returns (tenant header, links, orderBy, throttling)."""
 
 import os
-from unittest.mock import AsyncMock, patch
 
 import pytest
 
@@ -224,27 +223,11 @@ async def test_regional_meteo_humidity_alias(monkeypatch):
 
 # --- B5: throttling ----------------------------------------------------------
 
-@pytest.mark.asyncio
-async def test_subscription_spec_has_no_throttling():
-    from app.api import setup
+def test_subscription_spec_has_no_throttling(monkeypatch):
+    from app.config import get_settings
+    from app.services.subscriptions import build_registrar
 
-    with patch.object(setup, "INTERNAL_SECRET", "s3cr3t"), \
-         patch("app.api.setup.ModuleActivation") as MA, \
-         patch("app.api.setup.SubscriptionRegistrar") as SR:
-        MA.return_value.ensure_entities = AsyncMock(
-            return_value={"created": 0, "skipped": 2, "errors": [], "entity_ids": []})
-        MA.return_value.close = AsyncMock()
-        SR.return_value.ensure_all = AsyncMock(return_value={"created": 0, "skipped": 1, "errors": []})
-        body = setup.SetupParcelRequest(parcel_id="p1", tenant_id="test-tenant", action="activate")
-        req = type("R", (), {"headers": {"X-Internal-Service-Secret": "s3cr3t"}, "client": None})()
-        await setup.setup_parcel(req, body)  # type: ignore[arg-type]
+    monkeypatch.setattr(get_settings(), "internal_service_secret", "s3cr3t")
+    real = build_registrar()
     # The SDK defaults a missing key to 30 s: "none" must be an explicit None.
-    from nkz_platform_sdk.subscriptions import SubscriptionRegistrar as Real
-
-    real = Real(
-        orion_url="http://orion:1026",
-        notification_url="http://self/api/crop-health/webhooks/fiware-sensors",
-        subscriptions=SR.call_args.kwargs["subscriptions"],
-        module_name="crop-health",
-    )
     assert "throttling" not in real._body(real._subs[0], "test-tenant")

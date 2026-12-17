@@ -1,4 +1,4 @@
-"""Redis may be late or silent: the service keeps its client, and only the startup probe waits for it."""
+"""Redis may be late or silent: the service keeps its client and its probes keep answering."""
 import asyncio
 import time
 
@@ -9,6 +9,8 @@ from httpx import ASGITransport
 from app import main
 from app.config import get_settings
 from app.services import redis_state as rs
+
+STARTUP_PROBE_TIMEOUT_S = 1.0  # the shortest of the three probes that ask /health
 
 
 @pytest.fixture
@@ -66,9 +68,11 @@ async def server(monkeypatch):
     await s.stop()
 
 
-async def _get(path):
+async def _health():
     async with httpx.AsyncClient(transport=ASGITransport(app=main.app), base_url="http://t") as c:
-        return await c.get(path)
+        answer = await c.get("/health")
+    assert answer.status_code == 200
+    return answer.json()
 
 
 @pytest.mark.anyio
@@ -76,23 +80,22 @@ async def test_a_redis_that_arrives_late_is_used_without_a_restart(server):
     await server.stop()
     async with main.lifespan(main.app):
         assert await main.get_redis_state().set_json("k", {}, 10) is False
-        assert (await _get("/health/startup")).status_code == 503
-        assert (await _get("/health")).status_code == 200
+        assert (await _health())["redis"] == "error"
         await server.start(server.port)
         assert await main.get_redis_state().set_json("k", {}, 10) is True
-        assert (await _get("/health/startup")).status_code == 200
+        assert (await _health())["redis"] == "connected"
 
 
 @pytest.mark.anyio
-async def test_a_silent_redis_neither_hangs_the_probes_nor_the_commands(server, monkeypatch):
-    monkeypatch.setattr(rs, "SOCKET_TIMEOUT_S", 0.5)
-    monkeypatch.setattr(rs, "PING_TIMEOUT_S", 0.2)
+@pytest.mark.parametrize("silent_from_the_start", [True, False])
+async def test_a_silent_redis_neither_hangs_the_probes_nor_the_commands(server, monkeypatch, silent_from_the_start):
+    monkeypatch.setattr(rs, "SOCKET_TIMEOUT_S", 1.5)
+    server.silent = silent_from_the_start
     async with main.lifespan(main.app):
         server.silent = True
-        for path, code in (("/health", 200), ("/health/startup", 503)):
-            started = time.monotonic()
-            assert (await asyncio.wait_for(_get(path), 5)).status_code == code
-            assert time.monotonic() - started < 0.45
+        started = time.monotonic()
+        assert (await asyncio.wait_for(_health(), 5))["redis"] == "error"
+        assert time.monotonic() - started < STARTUP_PROBE_TIMEOUT_S
         assert await asyncio.wait_for(main.get_redis_state().set_json("k", {}, 10), 5) is False
         server.silent = False
         assert await main.get_redis_state().set_json("k", {}, 10) is True
@@ -104,7 +107,3 @@ async def test_a_wrong_redis_url_stops_the_start(monkeypatch):
     with pytest.raises(ValueError):
         async with main.lifespan(main.app):
             pass
-
-
-def test_the_probes_answer_before_kubernetes_gives_up():
-    assert rs.PING_TIMEOUT_S < 3 <= rs.SOCKET_TIMEOUT_S

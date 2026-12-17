@@ -32,8 +32,8 @@ SHADE_TTL_S = 3 * 86400
 MAX_FUTURE_SKEW_S = 300.0
 # A frozen Redis accepts and never answers: no command may wait for it forever.
 SOCKET_TIMEOUT_S = 5.0
-# Below the probes' own timeouts (3 s at least): a frozen Redis must not restart the pod.
-PING_TIMEOUT_S = 2.0
+# Below the shortest probe timeout on /health (1 s): a frozen Redis must not restart the pod.
+PING_TIMEOUT_S = 0.5
 
 
 @dataclass(frozen=True)

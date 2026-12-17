@@ -15,7 +15,7 @@ TOKEN = "user-jwt"
 PATH = "/api/crop-health/parcels/p1/phenology-status"
 # Routes that authenticate by their own credential, not the gateway identity.
 OWN_AUTH_PREFIXES = ("/api/crop-health/internal/", "/api/crop-health/webhooks/")
-PUBLIC = {"/health", "/health/startup", "/api/crop-health/docs", "/api/crop-health/redoc",
+PUBLIC = {"/health", "/api/crop-health/docs", "/api/crop-health/redoc",
           "/api/crop-health/openapi.json", "/api/crop-health/docs/oauth2-redirect"}
 
 

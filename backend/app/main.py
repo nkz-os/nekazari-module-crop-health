@@ -7,7 +7,7 @@ Main entry point. Lifespan manages Redis connection.
 import logging
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, Response
+from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.auth import ensure_signature_enforced
@@ -102,15 +102,6 @@ def create_app() -> FastAPI:
             "version": settings.app_version,
             **redis_health,
         }
-
-    # Startup probe only: Kubernetes stops asking after the first success, so a later Redis
-    # outage never takes the pod out of service.
-    @app.get("/health/startup")
-    async def startup_check(response: Response):
-        redis = (await _redis_state.health_check())["redis"] if _redis_state else "not_connected"
-        if redis != "connected":
-            response.status_code = 503
-        return {"redis": redis}
 
     # API routes
     app.include_router(api_router, prefix=settings.api_prefix)

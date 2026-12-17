@@ -4,6 +4,8 @@ Crop Health Module — FastAPI Application
 Main entry point. Lifespan manages Redis connection.
 """
 
+import asyncio
+import contextlib
 import logging
 from contextlib import asynccontextmanager
 
@@ -15,6 +17,7 @@ from app.config import get_settings
 from app.api import router as api_router
 from app.services.prediction_log import close_prediction_log, get_prediction_log
 from app.services.redis_state import RedisState
+from app.services.subscriptions import run_subscription_reconciler
 
 logger = logging.getLogger(__name__)
 
@@ -55,9 +58,15 @@ async def lifespan(app: FastAPI):
 
     _redis_state = await RedisState.create()
 
+    # In the background: neither the start nor /health waits for the broker or the platform.
+    reconciler = asyncio.create_task(run_subscription_reconciler())
+
     yield
 
     # Cleanup
+    reconciler.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await reconciler
     try:
         await close_prediction_log()
     except Exception:

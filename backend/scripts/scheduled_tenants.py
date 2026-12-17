@@ -11,6 +11,16 @@ MODULE_ID = "crop-health"
 CONNECT_RETRY_DELAYS_S = (2, 5, 10, 20)
 
 
+async def platform_tenants():
+    """The module's tenants by installation state; asks again while the platform cannot answer, then raises."""
+    for delay in CONNECT_RETRY_DELAYS_S:
+        try:
+            return await installed_tenants(MODULE_ID)
+        except InstalledTenantsUnavailable:
+            await asyncio.sleep(delay)
+    return await installed_tenants(MODULE_ID)
+
+
 async def scheduled_tenants() -> list[str]:
     """The configured list, in order, without suspended tenants.
 
@@ -21,17 +31,11 @@ async def scheduled_tenants() -> list[str]:
     configured = [t.strip() for t in os.environ.get("SCHEDULED_TENANTS", "").split(",") if t.strip()]
     if not configured:
         return []
-    states = None
-    for delay in (*CONNECT_RETRY_DELAYS_S, None):
-        try:
-            states = await installed_tenants(MODULE_ID)
-            break
-        except InstalledTenantsUnavailable as exc:
-            if delay is None:
-                print(f"[scheduled-tenants] platform unavailable, nothing skipped: {exc}",
-                      file=sys.stderr)
-                return configured
-            await asyncio.sleep(delay)
+    try:
+        states = await platform_tenants()
+    except InstalledTenantsUnavailable as exc:
+        print(f"[scheduled-tenants] platform unavailable, nothing skipped: {exc}", file=sys.stderr)
+        return configured
     active = {*states.enabled, *states.disabled, *states.not_installed}
     if not active:
         print("[scheduled-tenants] platform reported no tenant at all, nothing skipped",

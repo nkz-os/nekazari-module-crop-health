@@ -9,14 +9,11 @@ import os
 import sys
 
 import httpx
-from nkz_platform_sdk import installed_tenants
 
-from scripts.scheduled_tenants import scheduled_tenants
-
-MODULE_ID = "crop-health"
+from scripts.scheduled_tenants import CONNECT_RETRY_DELAYS_S, platform_tenants, scheduled_tenants
 
 
-async def _post_tenant(tenant: str, base_url: str, secret: str) -> dict:
+async def _post_once(tenant: str, base_url: str, secret: str) -> dict:
     async with httpx.AsyncClient(timeout=300.0) as client:
         resp = await client.post(
             f"{base_url}/api/crop-health/internal/work-alerts/run",
@@ -25,6 +22,16 @@ async def _post_tenant(tenant: str, base_url: str, secret: str) -> dict:
         )
         resp.raise_for_status()
         return resp.json()
+
+
+async def _post_tenant(tenant: str, base_url: str, secret: str) -> dict:
+    """Connect errors are retried; a request that was sent never is: its alerts may already be out."""
+    for delay in CONNECT_RETRY_DELAYS_S:
+        try:
+            return await _post_once(tenant, base_url, secret)
+        except (httpx.ConnectError, httpx.ConnectTimeout):
+            await asyncio.sleep(delay)
+    return await _post_once(tenant, base_url, secret)
 
 
 async def run_tenants(tenants: list[str], base_url: str, secret: str) -> int:
@@ -44,7 +51,7 @@ async def run_tenants(tenants: list[str], base_url: str, secret: str) -> int:
 async def _tenants() -> list[str]:
     if os.environ.get("SCHEDULED_TENANTS", "").strip():
         return await scheduled_tenants()
-    return list((await installed_tenants(MODULE_ID)).enabled)
+    return list((await platform_tenants()).enabled)
 
 
 async def main() -> None:

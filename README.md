@@ -150,9 +150,12 @@ docker-compose up -d  # backend + Redis
 
 cd backend
 python -m venv venv && source venv/bin/activate
-pip install -r requirements.txt
+pip install --require-hashes -r requirements.txt
+pip install --require-hashes -r requirements-dev.txt
 python -m pytest tests/ -v
 ```
+
+To change a backend dependency, edit `requirements.in` and run `backend/compile-requirements.sh` (needs uv 0.13.10); add `--upgrade` or `--upgrade-package <name>` to move versions. Test tools are in `requirements-dev.in`.
 
 ## Configuration
 

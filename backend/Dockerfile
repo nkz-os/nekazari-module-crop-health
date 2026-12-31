@@ -14,7 +14,7 @@ RUN apt-get update && \
     rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt .
-RUN pip install --no-cache-dir --prefix=/install -r requirements.txt
+RUN pip install --no-cache-dir --prefix=/install --require-hashes -r requirements.txt
 
 
 FROM python:3.12-slim
@@ -23,6 +23,7 @@ WORKDIR /app
 
 # Copy installed packages from builder
 COPY --from=builder /install /usr/local
+RUN pip check
 
 # Copy application code
 COPY app/ /app/app/

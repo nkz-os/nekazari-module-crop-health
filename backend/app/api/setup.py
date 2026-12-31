@@ -13,8 +13,6 @@ from datetime import date
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel
 
-from nkz_platform_sdk.activation import ModuleActivation
-
 from app.config import get_settings
 from app.services import context_client, subscriptions, weekly_report
 from app.services import phenology_dates
@@ -28,12 +26,6 @@ router = APIRouter(prefix="/internal", tags=["internal"])
 
 INTERNAL_SECRET = get_settings().internal_service_secret
 
-# Entities owned by crop-health (design spec §3.3)
-PLACEHOLDER_ENTITIES = [
-    {"type": "AgriCrop", "id_suffix": "default"},
-    {"type": "CropHealthAssessment", "id_suffix": "latest"},
-]
-
 
 class SetupParcelRequest(BaseModel):
     parcel_id: str
@@ -44,6 +36,7 @@ class SetupParcelRequest(BaseModel):
 
 @router.post("/setup-parcel", status_code=201)
 async def setup_parcel(request: Request, body: SetupParcelRequest):
+    """Activation only makes sure the tenant's sensor subscription exists; assessments create their own entities."""
     secret = request.headers.get("X-Internal-Service-Secret", "")
     if not INTERNAL_SECRET or not hmac.compare_digest(secret.encode(), INTERNAL_SECRET.encode()):
         logger.warning("Unauthorized internal setup-parcel call from %s", request.client)
@@ -62,25 +55,6 @@ async def setup_parcel(request: Request, body: SetupParcelRequest):
         logger.info("Teardown of crop-health for parcel %s", parcel_urn)
         return {"message": "torn_down", "parcel_id": body.parcel_id}
 
-    activation = ModuleActivation(tenant_id=body.tenant_id)
-    try:
-        result = await activation.ensure_entities(
-            parcel_id=parcel_urn, entities=PLACEHOLDER_ENTITIES
-        )
-    finally:
-        await activation.close()
-
-    logger.info(
-        "setup-parcel %s tenant=%s: created=%d skipped=%d errors=%d",
-        body.parcel_id, body.tenant_id,
-        result["created"], result["skipped"], len(result["errors"]),
-    )
-    if result["errors"] and not (result["created"] or result["skipped"]):
-        raise HTTPException(
-            status_code=502,
-            detail=f"Orion-LD entity creation failed: {result['errors'][:3]}",
-        )
-
     registrar = subscriptions.get_registrar()
     if registrar is None:
         raise HTTPException(status_code=503, detail="INTERNAL_SERVICE_SECRET not set")
@@ -89,14 +63,10 @@ async def setup_parcel(request: Request, body: SetupParcelRequest):
         "setup-parcel subscription ensure tenant=%s: created=%d skipped=%d errors=%d",
         body.tenant_id, sub_result["created"], sub_result["skipped"], len(sub_result["errors"]),
     )
+    if sub_result["errors"] and not (sub_result["created"] or sub_result["skipped"]):
+        raise HTTPException(status_code=502, detail="Sensor subscription could not be ensured")
 
-    return {
-        "message": "activated",
-        "parcel_id": body.parcel_id,
-        "created": result["created"],
-        "skipped": result["skipped"],
-        "entity_ids": result["entity_ids"],
-    }
+    return {"message": "activated", "parcel_id": body.parcel_id}
 
 
 class ScheduledRunRequest(BaseModel):

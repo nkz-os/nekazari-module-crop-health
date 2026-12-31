@@ -19,10 +19,16 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Check compiled requirements
+        run: |
+          pip install uv==0.13.10
+          ./compile-requirements.sh --check
+
       - name: Install dependencies
         run: |
-          pip install -r requirements.txt
-          pip install -r requirements-test.txt
+          pip install --require-hashes -r requirements.txt
+          pip install --require-hashes -r requirements-dev.txt
+          pip check
 
       - name: Run pytest
         run: python -m pytest tests/ -v --tb=short

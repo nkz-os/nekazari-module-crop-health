@@ -134,14 +134,17 @@ class TestMDSSeverity:
 class TestMDSCalculation:
     """MDS from trunk diameter readings."""
 
+    # A day of readings every 15 min: window [0, 86400].
+    DAY = dict(now=86400.0)
+
+    @staticmethod
+    def _day(values_at):
+        """96 readings, 15 min apart; values_at(i) gives the value in µm."""
+        return [TimeseriesPoint(ts=i * 900.0, value=values_at(i)) for i in range(97)]
+
     def test_normal_shrinkage(self):
-        readings = [
-            TimeseriesPoint(ts=1000.0, value=5000.0),  # µm
-            TimeseriesPoint(ts=2000.0, value=5100.0),
-            TimeseriesPoint(ts=3000.0, value=4900.0),
-            TimeseriesPoint(ts=4000.0, value=5050.0),
-        ]
-        result = calculate_mds_from_readings(readings, mds_ref=150.0)
+        readings = self._day(lambda i: {20: 5100.0, 60: 4900.0}.get(i, 5000.0))  # µm
+        result = calculate_mds_from_readings(readings, mds_ref=150.0, **self.DAY)
         assert result is not None
         # max=5100, min=4900, MDS=200µm, ratio=200/150=1.33
         assert result.mds_um == 200.0
@@ -149,12 +152,30 @@ class TestMDSCalculation:
 
     def test_insufficient_data(self):
         readings = [TimeseriesPoint(ts=1000.0, value=5000.0)]
-        result = calculate_mds_from_readings(readings, mds_ref=150.0)
+        result = calculate_mds_from_readings(readings, mds_ref=150.0, **self.DAY)
         assert result is None
 
     def test_empty_readings(self):
-        result = calculate_mds_from_readings([], mds_ref=150.0)
+        result = calculate_mds_from_readings([], mds_ref=150.0, **self.DAY)
         assert result is None
+
+    def test_a_gap_over_the_peak_gives_no_result_not_a_smaller_one(self):
+        # The afternoon minimum (i=60) falls in 3 h without readings: max-min would read 100 µm
+        # (LOW) instead of 200 µm (MEDIUM). No number is stated.
+        full = self._day(lambda i: {20: 5100.0, 60: 4900.0}.get(i, 5000.0))
+        gappy = [r for r in full if not 54 <= r.ts / 900.0 <= 66]
+        assert calculate_mds_from_readings(gappy, mds_ref=150.0, **self.DAY) is None
+
+    def test_a_reading_older_than_the_day_is_left_out(self):
+        # 25 h are read so that the day is whole; a swelling 24.5 h ago is yesterday's.
+        day = self._day(lambda i: {20: 5100.0, 60: 4900.0}.get(i, 5000.0))
+        yesterday = [TimeseriesPoint(ts=-1800.0, value=5400.0)]
+        result = calculate_mds_from_readings(yesterday + day, mds_ref=150.0, **self.DAY)
+        assert result is not None and result.mds_um == 200.0
+
+    def test_a_sensor_installed_this_afternoon_gives_no_whole_day_result(self):
+        recent = self._day(lambda i: 5000.0 + (i % 7))[80:]
+        assert calculate_mds_from_readings(recent, mds_ref=150.0, **self.DAY) is None
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -223,4 +244,4 @@ def test_mds_without_reference_gives_no_result():
     from app.schemas import TimeseriesPoint
 
     readings = [TimeseriesPoint(ts=1.0, value=1000.0), TimeseriesPoint(ts=2.0, value=1180.0)]
-    assert calculate_mds_from_readings(readings, mds_ref=None) is None
+    assert calculate_mds_from_readings(readings, mds_ref=None, now=3.0) is None

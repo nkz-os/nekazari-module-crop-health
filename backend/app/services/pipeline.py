@@ -20,6 +20,7 @@ import dataclasses
 import logging
 import math
 import statistics
+import time
 from bisect import bisect_right
 from datetime import date, datetime, timedelta, timezone
 
@@ -29,7 +30,8 @@ from nkz_platform_sdk import auth as sdk_auth
 from nkz_platform_sdk.crypto import generate_hmac_signature
 
 from app.config import get_settings
-from app.engines.mds_model import calculate_mds_from_readings
+from app.engines.mds_model import MDS_FETCH_HOURS, MDS_SPAN_S, calculate_mds_from_readings
+from app.engines.window_coverage import window_coverage
 from app.engines.soil_water_balance import SoilWaterBalanceResult
 from app.engines.under_panel_stress import (
     MIN_GHI_WM2,
@@ -656,6 +658,52 @@ def _root_by_day(
 
 
 _PARCEL_READING_MAX_AGE_S = 3600.0
+# MDS results not stated because the day's window had a gap, since the process started.
+_mds_not_covered = 0
+# A fault is logged when it starts, then at most once per this interval per device: a gap stays
+# inside the 24 h window for a day, and a one-minute sensor would otherwise log every reading.
+MDS_NOT_COVERED_LOG_EVERY_S = 3600.0
+# (tenant, device) -> [time of the last WARNING, results not stated since then without one].
+# An entry lives while its device's window is at fault and is dropped once MDS is stated again.
+_mds_fault_log: dict[tuple[str, str], list] = {}
+
+
+def _mds_window_recovered(tenant_id, device_id) -> None:
+    """MDS was stated again: the device's next fault is logged at once."""
+    _mds_fault_log.pop((tenant_id, device_id), None)
+
+
+def _log_mds_not_covered(readings, tenant_id, device_id, now: float) -> None:
+    """A WARNING naming the window's fault (stale, too few, gap), never the readings themselves.
+
+    Every result not stated is counted; the WARNING comes when the fault starts and then at
+    most once per MDS_NOT_COVERED_LOG_EVERY_S per device, with how many were not logged.
+    """
+    global _mds_not_covered
+    cov = window_coverage([r.ts for r in readings], span_s=MDS_SPAN_S, now=now)
+    key = (tenant_id, device_id)
+    if cov.ok:
+        _mds_fault_log.pop(key, None)
+        return
+    _mds_not_covered += 1
+    entry = _mds_fault_log.get(key)
+    if entry is not None and now - entry[0] < MDS_NOT_COVERED_LOG_EVERY_S:
+        entry[1] += 1
+        return
+    suppressed = entry[1] if entry is not None else 0
+    _mds_fault_log[key] = [now, 0]
+
+    def _s(v):
+        return f"{v:.0f}" if v is not None else "-"
+
+    logger.warning(
+        "pipeline: MDS not stated, the day's window is stale or has a gap: tenant=%s device=%s "
+        "reason=%s gap_s=%s age_s=%s not_logged_since_last=%d not_covered_total=%d",
+        tenant_id, device_id, cov.reason, _s(cov.largest_gap_s), _s(cov.latest_age_s),
+        suppressed, _mds_not_covered,
+    )
+
+
 # Optional water stress and zone rollup attributes: omitted from the payload when unknown,
 # and the upsert is a merge, so a stale value from an earlier write must be deleted.
 _WATER_STRESS_OPTIONAL_ATTRS = (
@@ -683,12 +731,14 @@ _BALANCE_ATTRS = (
     "waterBalanceDeficit", "waterDeficitMm", "waterloggingRiskLevel", "waterloggingSaturationHours",
     "waterloggingExcessMm", "waterloggingDrainageRateMmH",
 )
+# The MDS attributes: a trunk-diameter run that states no MDS deletes them (see _mds_unstated).
+_MDS_ATTRS = ("mdsSeverity", "mdsValue", "mdsRatio")
 _AIR_TEMP_RANGE_C = (-50.0, 60.0)
 _RH_RANGE_PCT = (0.0, 100.0)
 
 
 async def _clear_stale_water_stress(
-    entity: dict, tenant_id: str, *, zone: bool = False, stage_table=None,
+    entity: dict, tenant_id: str, *, zone: bool = False, stage_table=None, mds_unstated: bool = False,
 ) -> None:
     """Delete the optional attributes the payload omitted (best-effort).
 
@@ -696,12 +746,16 @@ async def _clear_stale_water_stress(
     next to a newer fidelity. 404 (already absent) is success; any other failure
     is logged and never fails the publish. A ``zone`` entity only carries the balance and stage groups.
     An unread ``stage_table`` says nothing about the crop: the day's earlier stage stays.
+    ``mds_unstated``: this trunk-diameter run stated no MDS, so the day's entity must not keep
+    an earlier one next to a severity that no longer counts it. Only that run passes it: no
+    other metric computes MDS. A failed MDS delete is an ERROR; the next such run repeats it.
     """
     optional = () if zone else _WATER_STRESS_OPTIONAL_ATTRS
     missing = [a for a in optional if a not in entity]
     groups = (_BALANCE_ATTRS,) if getattr(stage_table, "unread", False) else (_BALANCE_ATTRS, _STAGE_ATTRS)
     absent = [group for group in groups if group[0] not in entity]
-    if not (missing or absent) or not tenant_id:
+    mds = list(_MDS_ATTRS) if mds_unstated else []  # an unstated MDS is never in the payload
+    if not (missing or absent or mds) or not tenant_id:
         return
     try:
         from nkz_platform_sdk.orion import OrionClient
@@ -713,22 +767,28 @@ async def _clear_stale_water_stress(
             context_url=settings.orion_ld_context,
         )
     except Exception as exc:  # noqa: BLE001 -- must not fail the publish
-        logger.warning("pipeline: cannot clear stale water stress on %s: %s", entity.get("id"), exc)
+        log = logger.error if mds else logger.warning
+        log("pipeline: cannot clear stale water stress on %s (tenant=%s, mds_unstated=%s): %s",
+            entity.get("id"), tenant_id, bool(mds), exc)
         return
 
-    async def delete(attr: str) -> bool:
+    async def delete(attr: str, *, loud: bool = False) -> bool:
         """False only when the attribute was not there."""
+        log = logger.error if loud else logger.warning
         try:
             await client.delete_entity_attr(entity["id"], attr)
         except httpx.HTTPStatusError as exc:
             if exc.response.status_code == 404:
                 return False
-            logger.warning("pipeline: delete %s on %s failed: %s", attr, entity.get("id"), exc)
+            log("pipeline: delete %s on %s failed (tenant=%s): %s", attr, entity.get("id"), tenant_id, exc)
         except Exception as exc:  # noqa: BLE001
-            logger.warning("pipeline: delete %s on %s failed: %s", attr, entity.get("id"), exc)
+            log("pipeline: delete %s on %s failed (tenant=%s): %s", attr, entity.get("id"), tenant_id, exc)
         return True
 
     try:
+        # First: an earlier MDS left beside a severity that no longer counts it is a contradiction.
+        for attr in mds:
+            await delete(attr, loud=True)
         for attr in missing:
             await delete(attr)
         # Most entities without a group never had it: the first attribute tells.
@@ -742,6 +802,18 @@ async def _clear_stale_water_stress(
             await client.close()
         except Exception:  # noqa: BLE001
             pass
+
+
+def _mds_unstated(metric_type: str, sensor_context, assessment: CropHealthAssessment) -> bool:
+    """This run judged the day's trunk-diameter window and stated no MDS.
+
+    Only an open-field trunk-diameter run computes MDS; any other run leaves the day's MDS alone.
+    """
+    return (
+        metric_type == MetricType.TRUNK_DIAMETER.value
+        and sensor_context != UNDER_PANEL
+        and assessment.mds is None
+    )
 
 
 async def _read_parcel_readings(
@@ -1320,6 +1392,8 @@ async def trigger(
         )
 
     zone_results: list[CropHealthAssessment] = []
+    # The first zone whose engines read this device and finished: only it judged the window.
+    sensor_result: CropHealthAssessment | None = None
     for z in zones:
         is_sensor = device_coords is not None and point_in_polygon(
             device_coords[0], device_coords[1], z.geometry
@@ -1385,6 +1459,8 @@ async def trigger(
             **{k: v for k, v in used_fidelity.items() if v in _KNOWN_FIDELITIES},
         }
         zone_results.append(a)
+        if is_sensor and sensor_result is None:
+            sensor_result = a
 
     if not zone_results:
         logger.warning("trigger: all zones failed for %s — no assessment", effective_parcel)
@@ -1404,7 +1480,13 @@ async def trigger(
         await _publish_assessment(a.to_zone_ngsi_ld(), tenant_id)
     rollup_entity = rollup.to_ngsi_ld()
     if await _publish_assessment(rollup_entity, tenant_id):
-        await _clear_stale_water_stress(rollup_entity, tenant_id, stage_table=stage_table)
+        await _clear_stale_water_stress(
+            rollup_entity, tenant_id, stage_table=stage_table,
+            mds_unstated=(
+                sensor_result is not None and rollup.mds is None
+                and _mds_unstated(metric_type, sensor_context, sensor_result)
+            ),
+        )
     # Preserve the sensor-path derived events + parent aggregation on the rollup.
     await _emit_assessment_side_effects(
         rollup, tenant_id, now, rollup.phenology_stage
@@ -1519,8 +1601,13 @@ async def _run_engines(
 
     # MDS (triggered by trunk diameter dendrómetro)
     if metric_type == MetricType.TRUNK_DIAMETER.value and not from_under_panel:
-        readings = await redis_state.get_window(entity_id, "trunkDiameter", hours=24)
-        assessment.mds = calculate_mds_from_readings(readings, mds_ref=phenology.mds_ref)
+        readings = await redis_state.get_window(entity_id, "trunkDiameter", hours=MDS_FETCH_HOURS)
+        now_s = time.time()  # the sliding window reads against the same clock
+        assessment.mds = calculate_mds_from_readings(readings, mds_ref=phenology.mds_ref, now=now_s)
+        if assessment.mds is None and readings and phenology.mds_ref is not None:
+            _log_mds_not_covered(readings, tenant_id, entity_id, now_s)
+        elif assessment.mds is not None:
+            _mds_window_recovered(tenant_id, entity_id)
 
     # Soil water balance: the parcel's daily state, stepped by the scheduled run.
     swb = parcel_balance
@@ -1977,7 +2064,10 @@ async def _run_engines(
     if publish:
         published = await publish_assessment(assessment, tenant_id)
         if published and parcel_stress:
-            await _clear_stale_water_stress(assessment.to_ngsi_ld(), tenant_id, stage_table=stage_table)
+            await _clear_stale_water_stress(
+                assessment.to_ngsi_ld(), tenant_id, stage_table=stage_table,
+                mds_unstated=_mds_unstated(metric_type, sensor_context, assessment),
+            )
         if published:
             logger.info(
                 "Assessment published: parcel=%s severity=%s action=%s",

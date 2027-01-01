@@ -273,7 +273,7 @@ async def test_zonal_publish_says_the_stage_table_was_not_read(monkeypatch):
     async def unread(*a, **k):
         return StageTable(unread=True)
 
-    async def clear(entity, tenant_id, *, zone=False, stage_table=None):
+    async def clear(entity, tenant_id, *, zone=False, stage_table=None, mds_unstated=False):
         cleared.append(stage_table.unread)
 
     monkeypatch.setattr(pipeline.context_client, "get_phenology_stages", unread)

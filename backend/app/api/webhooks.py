@@ -14,6 +14,7 @@ triggers the inference pipeline in a background task.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 from datetime import datetime, timezone
@@ -27,6 +28,17 @@ from app.services import pipeline
 from app.services.observation_medium import DeviceMediumGate
 
 logger = logging.getLogger(__name__)
+
+# A reading the sliding window could not store is retried after these waits (s), then lost.
+# The waits run in the background task, after Orion already has its 204.
+STORE_RETRY_WAITS_S = (1.0, 3.0)
+# At most this many readings wait for a retry at once; a reading that finds them all taken is
+# lost at once instead of waiting, so a Redis outage cannot pile up sleeping tasks without bound.
+# 32 is sized on the notification rate: a design choice, not measured.
+MAX_RETRYING_READINGS = 32
+_retry_slots = asyncio.Semaphore(MAX_RETRYING_READINGS)
+# Readings lost since the process started (logged with each loss).
+_lost_readings = 0
 
 router = APIRouter(tags=["webhooks"])
 
@@ -186,9 +198,10 @@ async def _ingest_reading(
         return
 
     # Redis sliding window, keyed by device — stable across readings
-    await redis_state.store_reading(
-        device_id=device_id, metric=metric_type.value, timestamp=ts, value=value,
-    )
+    if not await _store_with_retry(
+        redis_state, tenant_id=tenant_id, device_id=device_id, metric=metric_type.value, ts=ts, value=value,
+    ):
+        return
 
     # Before trigger: the engine sees the recorded parcel reading.
     await pipeline.record_parcel_reading(
@@ -215,6 +228,45 @@ async def _ingest_reading(
         tenant_id=tenant_id,
     )
     logger.info("Webhook: %s.%s=%.2f -> pipeline run", device_id, metric_name, value)
+
+
+async def _store_with_retry(
+    redis_state, *, tenant_id: str, device_id: str, metric: str, ts: float, value: float,
+) -> bool:
+    """Store one reading in the sliding window; False (and an ERROR) when it is lost.
+
+    A lost reading is a gap in the window the engines read (MDS: the day's max - min), so it
+    is never dropped in silence. The log names the reading, never its value.
+    """
+    global _lost_readings
+    attempts = 0
+    error = ""
+    holding_slot = False
+    try:
+        for wait in (0.0, *STORE_RETRY_WAITS_S):
+            if wait:
+                if not holding_slot:
+                    if _retry_slots.locked():
+                        break  # every retry slot taken: lost now, never queued
+                    await _retry_slots.acquire()
+                    holding_slot = True
+                await asyncio.sleep(wait)
+            attempts += 1
+            try:
+                await redis_state.store_reading(device_id=device_id, metric=metric, timestamp=ts, value=value)
+                return True
+            except Exception as exc:  # noqa: BLE001 -- any failure loses the reading; logged below
+                error = type(exc).__name__
+    finally:
+        if holding_slot:
+            _retry_slots.release()
+    _lost_readings += 1
+    logger.error(
+        "reading lost, not stored in the sliding window: tenant=%s device=%s metric=%s ts=%s "
+        "attempts=%d error=%s lost_total=%d",
+        tenant_id, device_id, metric, ts, attempts, error, _lost_readings,
+    )
+    return False
 
 
 def _read_measurement(

@@ -14,7 +14,15 @@ by the webhook handler; this engine reads them.
 
 from __future__ import annotations
 
+import math
+
+from app.engines.window_coverage import MAX_READING_AGE_S, window_coverage
 from app.schemas import MDSResult, Severity, TimeseriesPoint
+
+# MDS is the shrinkage over one day: the 24 h ending at the newest reading.
+MDS_SPAN_S = 24 * 3600.0
+# Hours to read from the sliding window so that a fresh window's whole day is there.
+MDS_FETCH_HOURS = math.ceil((MDS_SPAN_S + MAX_READING_AGE_S) / 3600.0)
 
 
 # ── Severity thresholds (ratio = MDS_actual / MDS_ref) ────────────────────────
@@ -56,6 +64,8 @@ def mds_severity(mds_actual: float, mds_ref: float) -> Severity:
 def calculate_mds_from_readings(
     readings: list[TimeseriesPoint],
     mds_ref: float | None,
+    *,
+    now: float,
 ) -> MDSResult | None:
     """Calculate MDS from a list of trunk diameter readings.
 
@@ -63,18 +73,23 @@ def calculate_mds_from_readings(
 
     Args:
         readings: Trunk diameter readings in µm from the sliding window.
-                  Must have at least 2 points.
         mds_ref: Reference MDS for the species/stage (µm); None when the crop
                  has no published reference.
+        now: The current time (UNIX s); only the freshness check reads it.
 
     Returns:
-        MDSResult, or None with insufficient data or without a reference
-        (no severity can be stated against a missing reference).
+        MDSResult over the 24 h ending at the newest reading, or None without a reference
+        (no severity can be stated against a missing reference) or when that day is stale
+        or has a gap (window_coverage): a gap over the day's peak would read as less stress
+        than there is.
     """
     if mds_ref is None or len(readings) < 2:
         return None
+    cov = window_coverage([r.ts for r in readings], span_s=MDS_SPAN_S, now=now)
+    if not cov.ok:
+        return None
 
-    values = [r.value for r in readings]
+    values = [r.value for r in readings if r.ts >= cov.window_start]
     window_max = max(values)
     window_min = min(values)
     mds_um = window_max - window_min
